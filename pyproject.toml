@@ -1,0 +1,20 @@
+[project]
+name = "jobqueue"
+version = "1.0.0"
+description = "A from-scratch distributed job queue & workflow (DAG) engine on Postgres: SKIP LOCKED claiming, retries with backoff, heartbeat-based crash recovery, and a live dashboard."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "psycopg[binary]",
+    "psycopg_pool",
+    "httpx",
+    "pydantic",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

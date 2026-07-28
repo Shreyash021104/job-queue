@@ -1,0 +1,27 @@
+"""Environment-driven configuration with local-dev defaults."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Config:
+    database_url: str = os.getenv("DATABASE_URL", "postgres://localhost:5432/jobqueue")
+    api_host: str = os.getenv("API_HOST", "127.0.0.1")
+    api_port: int = int(os.getenv("API_PORT", "8090"))
+
+    # Worker
+    worker_concurrency: int = int(os.getenv("WORKER_CONCURRENCY", "4"))
+    heartbeat_seconds: float = float(os.getenv("HEARTBEAT_SECONDS", "2"))
+    poll_seconds: float = float(os.getenv("POLL_SECONDS", "0.5"))
+
+    # Monitor: a job whose heartbeat is older than this is assumed crashed.
+    stale_seconds: int = int(os.getenv("STALE_SECONDS", "10"))
+
+    # Retry backoff: delay = min(base * 2**retry_count, cap)
+    backoff_base_seconds: float = float(os.getenv("BACKOFF_BASE_SECONDS", "2"))
+    backoff_cap_seconds: float = float(os.getenv("BACKOFF_CAP_SECONDS", "60"))
+
+
+cfg = Config()
