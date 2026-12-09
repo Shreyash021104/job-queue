@@ -26,8 +26,11 @@ be verified against a real database.
 
 - The queue is **transactional on Postgres**. Prefer a single atomic SQL statement over
   read-then-write logic anywhere jobs change state.
-- New task handlers go in `app/tasks.py` via the `@task("name")` decorator: a function
-  `handler(payload, job) -> result` that raises on failure.
+- Built-in demo task handlers live in `app/tasks.py`. Users register their own with the
+  same `@task("name")` decorator in their own module and run
+  `python -m app worker --tasks their.module` (see `examples/`).
+- Any state change a worker makes must stay fenced on `locked_by` (see `tests/test_fencing.py`).
+- Quick start for contributors: `docker compose up --build`.
 - Keep the worker/monitor/API split — each is launchable via `python -m app <name>` and
   orchestrated by `scripts/devrun.py`.
 

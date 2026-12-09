@@ -11,6 +11,99 @@ visible on a live dashboard.
   <em>A worker pool draining the queue, retry/backoff and dead-lettering, a DAG workflow, and a killed worker's job auto-recovered. (<a href="docs/demo.mp4">full-quality video</a>)</em>
 </p>
 
+## Quick start (one command)
+
+Needs only Docker. No API keys, no accounts.
+
+```bash
+git clone https://github.com/Shreyash021104/job-queue && cd job-queue
+docker compose up --build        # Postgres + API/dashboard + monitor + 2 workers
+open http://localhost:8090       # dashboard
+```
+
+Then enqueue a job that runs **your own code** (the example task lives in
+[`examples/email_tasks.py`](examples/email_tasks.py)):
+
+```bash
+curl -s localhost:8090/jobs -H 'content-type: application/json' \
+  -d '{"task":"send_welcome_email","payload":{"email":"you@example.com"},"queue":"emails"}'
+```
+
+## Use it in your own app
+
+**1. Write tasks in your own module.** A task is a plain function that gets the JSON
+payload and the job row, returns a JSON-serialisable result, and raises to fail
+(which triggers retry with backoff, then dead-letter):
+
+```python
+# myapp/jobs.py
+from app.tasks import task
+
+@task("send_welcome_email")
+def send_welcome_email(payload, job):
+    mailer.send(payload["email"], "Welcome!")
+    return {"sent_to": payload["email"]}
+```
+
+**2. Point a worker at it.** No edits to this repo:
+
+```bash
+python -m app worker --tasks myapp.jobs --queues default,emails --concurrency 8
+# or with env vars: TASK_MODULES=myapp.jobs WORKER_QUEUES=default,emails
+```
+
+A typo in `--tasks` stops the worker at startup with a clear message (exit code 2)
+instead of silently dead-lettering every job later.
+
+**3. Enqueue inside your own transaction.** Because the queue is a Postgres table,
+the job can be written in the *same* transaction as your data. It exists only if you
+commit, and no worker can see it before then:
+
+```python
+import psycopg
+from app.client import enqueue
+
+with psycopg.connect(DATABASE_URL) as conn:          # one transaction
+    conn.execute("INSERT INTO users (email) VALUES (%s)", (email,))
+    enqueue(conn, "send_welcome_email", {"email": email}, queue="emails")
+# committed -> user AND job exist.  exception -> rolled back, neither exists.
+```
+
+That removes the classic dual-write bug of Redis/RabbitMQ-backed queues: "saved the
+user, crashed before publishing the job" (or the worker running before the user row is
+committed). Try it: `python examples/signup_app.py alice@example.com` and
+`python examples/signup_app.py --fail bob@example.com`. No connection handy? Use
+`app.client.Client(DATABASE_URL).enqueue(...)`.
+
+**4. Recover dead-lettered jobs.** Fixed the bug or the outage that killed a job? Filter
+the dashboard to **dead** and click **Retry**, or call the API. The job goes back to the
+queue with a fresh retry budget; its last error is kept for context.
+
+<p align="center">
+  <img src="docs/dashboard-dead-letter.png" alt="Dashboard filtered to dead-lettered jobs, each with a Retry button" width="100%" />
+</p>
+
+```bash
+curl -s -X POST localhost:8090/jobs/42/retry          # 409 if the job isn't dead/cancelled
+curl -s 'localhost:8090/api/jobs?status=dead'         # list the dead-letter queue
+```
+
+## How it compares
+
+| | QForge (this repo) | [Procrastinate](https://procrastinate.readthedocs.io/) | [PgQueuer](https://github.com/janbjorge/PgQueuer) | [River](https://pkg.go.dev/github.com/riverqueue/river) |
+|---|---|---|---|---|
+| Language | Python | Python | Python | Go |
+| Storage | Postgres only | Postgres only | Postgres only | Postgres only |
+| Enqueue in your transaction | yes (`app.client.enqueue(conn, ...)`) | yes ([external connection](https://procrastinate.readthedocs.io/en/stable/howto/production/external_connection.html)) | yes (listed in its README) | yes (`InsertTx`) |
+| Crashed-worker recovery | automatic: heartbeat + monitor, with lease fencing | heartbeats detect stalled jobs; you add a periodic task to retry them ([docs](https://procrastinate.readthedocs.io/en/main/howto/production/retry_stalled_jobs.html)) | automatic with `heartbeat_timeout` ([docs](https://janbjorge.github.io/pgqueuer/guides/heartbeat/)) | yes |
+| DAG workflows built in | yes | not in the docs we read | not in the docs we read | not verified |
+| Dashboard | built in, with dead-letter retry | not verified | yes (listed in its README) | not verified |
+| Maturity | young, single maintainer | mature | mature | mature |
+
+The honest pitch: pick QForge if you want a small, readable Postgres queue with DAG
+workflows built in and want to understand every line of it. Pick Procrastinate or
+PgQueuer if you need a mature library today.
+
 ## The problem this is built around
 
 Every backend eventually needs to run work *outside* the request path — send the email,
@@ -82,10 +175,27 @@ of seconds. The monitor treats any `running` job with a stale heartbeat as orpha
 requeues it. A crash requeue counts as a failed attempt, so a job that repeatedly kills
 workers eventually dead-letters instead of looping forever.
 
+### 2b. Lease fencing: a slow worker can't clobber the new owner
+Heartbeats have a failure mode: a worker that is alive but stalled (long GC pause,
+network blip) misses its heartbeats, the monitor requeues its job, and a second worker
+claims it. When the first worker wakes up it reports its result. Without a guard that
+late report would overwrite the job: a late *failure* put the job back to `pending`
+while the second worker was still running it, so a **third** worker could claim it too.
+So every state change a worker makes is fenced on ownership:
+
+```sql
+UPDATE jobs SET status='succeeded', ... WHERE id=$1 AND status='running' AND locked_by=$worker
+```
+
+If the worker no longer holds the lease the update matches zero rows, the result is
+discarded and the worker logs it. Heartbeats use the same check, so a worker learns it
+lost the lease. Tests: `tests/test_fencing.py`.
+
 ### 3. Retries, backoff, and dead-letter
 A failed attempt increments `retry_count` and reschedules with `delay = min(base·2^n, cap)`
 — exponential backoff so a flapping dependency isn't hammered. Past `max_retries` the job
-moves to the **`dead`** state (dead-letter) for inspection instead of retrying forever.
+moves to the **`dead`** state (dead-letter) for inspection instead of retrying forever, and
+can be sent back with `POST /jobs/{id}/retry` (or the dashboard's Retry button).
 
 ### 4. DAG workflows without a workflow engine
 A workflow is just jobs that carry `workflow_id`, `step_name`, and `depends_on[]`. Steps with
@@ -106,10 +216,13 @@ python -m pytest -q
 
 They cover: **concurrent claiming** (10 threads, 60 jobs, each claimed exactly once), priority
 and delayed-schedule ordering, **retry→backoff→dead-letter**, **DAG** unblocking in dependency
-order and the failure-cancel cascade, and **crash recovery** (a stale-heartbeat job is
-requeued and completed by another worker).
+order and the failure-cancel cascade, **crash recovery** (a stale-heartbeat job is
+requeued and completed by another worker), **lease fencing** (a stale worker's late result is
+ignored), **transactional enqueue** (commit/rollback/invisible-before-commit), **user task
+modules** (loading, fail-fast errors, end-to-end run) and the **retry API**. CI also boots the
+full `docker compose` stack and runs a user task through it.
 
-## Running locally
+## Running locally without Docker
 
 Requires Python 3.11+ and PostgreSQL (`brew install postgresql@16 && brew services start
 postgresql@16`).
@@ -155,6 +268,11 @@ curl -s localhost:8090/workflows -H 'content-type: application/json' -d '{
 - **Prometheus metrics** (claim latency, queue depth, retry rate) and alerting on dead-letter
   growth — pair it with the observability pipeline (Project 6).
 - **Priority-fairness** guards so a flood of high-priority jobs can't starve a queue.
+
+## Security
+
+The API has no authentication yet and binds to `127.0.0.1` by default. See
+[SECURITY.md](SECURITY.md) before exposing it anywhere.
 
 ## License
 
