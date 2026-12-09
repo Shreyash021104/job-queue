@@ -1,0 +1,59 @@
+# One-command quick start: Postgres + API/dashboard + heartbeat monitor + 2 workers.
+#   docker compose up --build        then open http://localhost:8090
+# Ports bind to 127.0.0.1 only: the API has no authentication yet, so do not
+# expose it on a public interface.
+x-app: &app
+  build: .
+  image: qforge-local
+  environment:
+    DATABASE_URL: postgres://qforge:qforge@db:5432/jobqueue
+    # Your own task modules and queues for the workers (see README).
+    TASK_MODULES: examples.email_tasks
+    WORKER_QUEUES: default,emails
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: qforge
+      POSTGRES_PASSWORD: qforge     # local demo only; change for anything shared
+      POSTGRES_DB: jobqueue
+    ports: ["127.0.0.1:5433:5432"]  # host access for examples/signup_app.py
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U qforge -d jobqueue"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    build: .
+    image: qforge-local
+    entrypoint: ["python", "scripts/migrate.py"]
+    environment:
+      DATABASE_URL: postgres://qforge:qforge@db:5432/jobqueue
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    command: ["api"]
+    ports: ["127.0.0.1:8090:8090"]
+
+  monitor:
+    <<: *app
+    command: ["monitor"]
+
+  worker:
+    <<: *app
+    command: ["worker"]
+    deploy:
+      replicas: 2
+
+volumes:
+  pgdata:
