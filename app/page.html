@@ -30,6 +30,14 @@
   .tablewrap{max-height:520px; overflow:auto;}
   .err{color:#ff8f8f; font-family:ui-monospace,monospace; font-size:11px;}
   code{background:#0b0e14; padding:1px 5px; border-radius:4px; font-size:11.5px;}
+  .panel h2 { display:flex; align-items:center; gap:10px; }
+  .panel h2 .grow { flex:1; }
+  select, button { background:#0b0e14; color:var(--fg); border:1px solid var(--border); border-radius:6px; font:12px inherit; padding:4px 8px; }
+  button.retry { color:var(--green); cursor:pointer; padding:2px 8px; }
+  button.retry:hover { border-color:var(--green); }
+  button.retry:disabled { opacity:.5; cursor:default; }
+  #toast { position:fixed; right:18px; bottom:18px; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 14px; display:none; }
+  @media (max-width:800px){ .cards{grid-template-columns:repeat(3,1fr);} .wrap{padding:16px;} }
 </style>
 </head>
 <body>
@@ -45,15 +53,23 @@
   </div>
 
   <div class="panel">
-    <h2>Jobs <span class="muted" style="text-transform:none; font-weight:400;">· newest first · auto-refresh</span></h2>
+    <h2><span>Jobs</span> <span class="muted grow" style="text-transform:none; font-weight:400;">· newest first · auto-refresh</span>
+      <label class="muted" style="text-transform:none;font-weight:400" for="f-status">Show</label>
+      <select id="f-status" aria-label="Filter jobs by status">
+        <option value="">all</option><option value="dead">dead (dead-letter)</option>
+        <option value="running">running</option><option value="pending">pending</option>
+        <option value="blocked">blocked</option><option value="succeeded">succeeded</option>
+        <option value="cancelled">cancelled</option>
+      </select></h2>
     <div class="tablewrap">
       <table>
-        <thead><tr><th>#</th><th>Task</th><th>Queue</th><th>Prio</th><th>Status</th><th>Attempts</th><th>Retries</th><th>Workflow</th><th>Last error</th></tr></thead>
+        <thead><tr><th>#</th><th>Task</th><th>Queue</th><th>Prio</th><th>Status</th><th>Attempts</th><th>Retries</th><th>Workflow</th><th>Last error</th><th></th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
     </div>
   </div>
 </div>
+<div id="toast" role="status" aria-live="polite"></div>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -69,7 +85,8 @@ async function refresh() {
   $("c-pending").textContent = by.pending || 0;
   $("c-dead").textContent = by.dead || 0;
 
-  const jobs = await (await fetch("/api/jobs?limit=100")).json();
+  const f = $("f-status").value;
+  const jobs = await (await fetch("/api/jobs?limit=100" + (f ? "&status=" + encodeURIComponent(f) : ""))).json();
   $("rows").innerHTML = jobs.map(j => `<tr>
     <td class="mono">${j.id}</td>
     <td class="mono">${esc(j.task)}</td>
@@ -80,8 +97,25 @@ async function refresh() {
     <td class="mono">${j.retry_count}/${j.max_retries}</td>
     <td class="mono muted">${j.step_name ? esc(j.step_name) : "—"}</td>
     <td class="err">${esc(j.last_error||"")}</td>
-  </tr>`).join("") || `<tr><td colspan="9" class="muted" style="text-align:center;padding:20px">No jobs yet — enqueue some via the API.</td></tr>`;
+    <td>${(j.status === "dead" || j.status === "cancelled") && !j.workflow_id
+        ? `<button class="retry" data-id="${j.id}" title="Requeue with a fresh retry budget">Retry</button>` : ""}</td>
+  </tr>`).join("") || `<tr><td colspan="10" class="muted" style="text-align:center;padding:20px">${f ? "No " + esc(f) + " jobs." : "No jobs yet — enqueue some via the API."}</td></tr>`;
 }
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast._t); toast._t = setTimeout(() => t.style.display = "none", 2500);
+}
+
+$("rows").addEventListener("click", async (e) => {
+  const b = e.target.closest("button.retry"); if (!b) return;
+  b.disabled = true;
+  const r = await fetch(`/jobs/${b.dataset.id}/retry`, { method: "POST" });
+  const body = await r.json().catch(() => ({}));
+  toast(r.ok ? `Job ${b.dataset.id} requeued` : `Retry failed: ${body.detail || r.status}`);
+  refresh();
+});
+$("f-status").addEventListener("change", refresh);
 refresh();
 setInterval(refresh, 1000);
 </script>

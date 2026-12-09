@@ -15,6 +15,10 @@ class Config:
     worker_concurrency: int = int(os.getenv("WORKER_CONCURRENCY", "4"))
     heartbeat_seconds: float = float(os.getenv("HEARTBEAT_SECONDS", "2"))
     poll_seconds: float = float(os.getenv("POLL_SECONDS", "0.5"))
+    # Comma-separated queues a worker claims from, and your own task modules to
+    # import (each uses @task from app.tasks). CLI flags override these.
+    worker_queues: str = os.getenv("WORKER_QUEUES", "default")
+    task_modules: str = os.getenv("TASK_MODULES", "")
 
     # Monitor: a job whose heartbeat is older than this is assumed crashed.
     stale_seconds: int = int(os.getenv("STALE_SECONDS", "10"))

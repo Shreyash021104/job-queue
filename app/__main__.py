@@ -2,6 +2,7 @@
 
     python -m app api        # HTTP API + dashboard
     python -m app worker     # a worker pool (run several for concurrency)
+        [--tasks myapp.jobs] [--queues default,emails] [--concurrency 8]
     python -m app monitor    # heartbeat monitor (requeues crashed-worker jobs)
 """
 from __future__ import annotations
@@ -21,7 +22,7 @@ def main() -> None:
         uvicorn.run("app.api:app", host=cfg.api_host, port=cfg.api_port, log_level="warning")
     elif cmd == "worker":
         from .worker import run
-        run()
+        run(sys.argv[2:])
     elif cmd == "monitor":
         from .monitor import run
         run()

@@ -68,6 +68,32 @@ CREATE INDEX IF NOT EXISTS jobs_wf_idx ON jobs (workflow_id);
 """
 
 
+ENQUEUE_SQL = """INSERT INTO jobs (task, payload, queue, priority, max_retries, scheduled_at)
+   VALUES (%s, %s::jsonb, %s, %s, %s, now() + make_interval(secs => %s))
+   RETURNING *"""
+
+
+def enqueue_in(conn, task: str, payload: dict | None = None, *, queue: str = "default",
+               priority: int = 0, max_retries: int = 3, delay_seconds: float = 0.0) -> dict:
+    """Insert a job using a connection (and transaction) the caller already owns.
+
+    This is the transactional-enqueue primitive: the job row is written in the
+    caller's transaction, so it exists only if that transaction commits and is
+    invisible to workers until then. Used by both `Store.enqueue` and the public
+    `app.client.enqueue` helper."""
+    if not task or not isinstance(task, str):
+        raise ValueError("task must be a non-empty string")
+    if max_retries < 0:
+        raise ValueError("max_retries must be >= 0")
+    if delay_seconds < 0:
+        raise ValueError("delay_seconds must be >= 0")
+    cur = conn.cursor(row_factory=dict_row)
+    return cur.execute(
+        ENQUEUE_SQL,
+        (task, json.dumps(payload or {}), queue, priority, max_retries, delay_seconds),
+    ).fetchone()
+
+
 class Store:
     def __init__(self, database_url: str):
         conninfo = database_url.replace("postgres://", "postgresql://", 1)
@@ -85,13 +111,8 @@ class Store:
     def enqueue(self, task: str, payload: dict | None = None, *, queue: str = "default",
                 priority: int = 0, max_retries: int = 3, delay_seconds: float = 0.0) -> dict:
         with self.pool.connection() as conn:
-            row = conn.execute(
-                """INSERT INTO jobs (task, payload, queue, priority, max_retries, scheduled_at)
-                   VALUES (%s, %s::jsonb, %s, %s, %s, now() + make_interval(secs => %s))
-                   RETURNING *""",
-                (task, json.dumps(payload or {}), queue, priority, max_retries, delay_seconds),
-            ).fetchone()
-            return row
+            return enqueue_in(conn, task, payload, queue=queue, priority=priority,
+                              max_retries=max_retries, delay_seconds=delay_seconds)
 
     # ── Claim (the crux) ───────────────────────────────────────────────────
     def claim(self, worker_id: str, queues: list[str]) -> Optional[dict]:
@@ -121,31 +142,55 @@ class Store:
                 (worker_id, queues),
             ).fetchone()
 
-    def heartbeat(self, job_id: int, worker_id: str) -> None:
-        with self.pool.connection() as conn:
-            conn.execute(
-                "UPDATE jobs SET heartbeat_at = now() WHERE id = %s AND locked_by = %s",
-                (job_id, worker_id),
-            )
-
-    # ── Complete / fail ────────────────────────────────────────────────────
-    def complete(self, job_id: int, result: Any) -> Optional[dict]:
+    def heartbeat(self, job_id: int, worker_id: str) -> bool:
+        """Refresh the lease. Returns False if this worker no longer owns the job
+        (the monitor requeued it), so the caller knows its result will be ignored."""
         with self.pool.connection() as conn:
             row = conn.execute(
-                """UPDATE jobs SET status='succeeded', result=%s::jsonb, finished_at=now(),
+                """UPDATE jobs SET heartbeat_at = now()
+                   WHERE id = %s AND locked_by = %s AND status = 'running'
+                   RETURNING id""",
+                (job_id, worker_id),
+            ).fetchone()
+            return row is not None
+
+    @staticmethod
+    def _owner_clause(worker_id: Optional[str]) -> tuple[str, tuple]:
+        """Fencing: when a worker_id is given, a state change only applies if that
+        worker still holds the job. A worker whose job was requeued after a missed
+        heartbeat (a "zombie") can then no longer overwrite the new owner's work."""
+        if worker_id is None:
+            return "", ()
+        return " AND status='running' AND locked_by=%s", (worker_id,)
+
+    # ── Complete / fail ────────────────────────────────────────────────────
+    def complete(self, job_id: int, result: Any, *, worker_id: Optional[str] = None) -> Optional[dict]:
+        """Mark a job succeeded. With worker_id, only if that worker still owns it;
+        returns None when the lease was lost (the result is discarded)."""
+        fence, fargs = self._owner_clause(worker_id)
+        with self.pool.connection() as conn:
+            row = conn.execute(
+                f"""UPDATE jobs SET status='succeeded', result=%s::jsonb, finished_at=now(),
                           updated_at=now(), last_error=NULL
-                   WHERE id=%s RETURNING *""",
-                (json.dumps(result), job_id),
+                   WHERE id=%s{fence} RETURNING *""",
+                (json.dumps(result), job_id, *fargs),
             ).fetchone()
             if row and row["workflow_id"]:
                 self._advance_workflow(conn, row["workflow_id"])
             return row
 
-    def fail(self, job_id: int, error: str, backoff_seconds: float) -> dict:
+    def fail(self, job_id: int, error: str, backoff_seconds: float, *,
+             worker_id: Optional[str] = None) -> Optional[dict]:
         """Record a failed attempt. Retry with backoff if attempts remain, else
-        move to the dead-letter state and fail the workflow if it's part of one."""
+        move to the dead-letter state and fail the workflow if it's part of one.
+        With worker_id, only applies if that worker still owns the job; returns
+        None when the lease was lost."""
+        fence, fargs = self._owner_clause(worker_id)
         with self.pool.connection() as conn:
-            job = conn.execute("SELECT * FROM jobs WHERE id=%s", (job_id,)).fetchone()
+            job = conn.execute(f"SELECT * FROM jobs WHERE id=%s{fence} FOR UPDATE",
+                               (job_id, *fargs)).fetchone()
+            if job is None:
+                return None
             new_retry = job["retry_count"] + 1
             if new_retry <= job["max_retries"]:
                 row = conn.execute(
@@ -202,6 +247,20 @@ class Store:
                         self._fail_workflow(conn, job["workflow_id"])
                 n += 1
             return n
+
+    # ── Dead-letter: manual retry ──────────────────────────────────────────
+    def retry(self, job_id: int) -> Optional[dict]:
+        """Send a dead (or cancelled stand-alone) job back to the queue with a
+        fresh retry budget. Returns None if the job is not in a retryable state.
+        Workflow steps are not retryable individually (their DAG already failed)."""
+        with self.pool.connection() as conn:
+            return conn.execute(
+                """UPDATE jobs SET status='pending', retry_count=0, scheduled_at=now(),
+                          locked_by=NULL, heartbeat_at=NULL, finished_at=NULL, updated_at=now()
+                   WHERE id=%s AND status IN ('dead','cancelled') AND workflow_id IS NULL
+                   RETURNING *""",
+                (job_id,),
+            ).fetchone()
 
     # ── DAG workflows ──────────────────────────────────────────────────────
     def submit_workflow(self, name: str, steps: list[dict]) -> dict:
@@ -262,8 +321,12 @@ class Store:
         with self.pool.connection() as conn:
             return conn.execute("SELECT * FROM jobs WHERE id=%s", (job_id,)).fetchone()
 
-    def list_jobs(self, limit: int = 100) -> list[dict]:
+    def list_jobs(self, limit: int = 100, status: Optional[str] = None) -> list[dict]:
         with self.pool.connection() as conn:
+            if status:
+                return conn.execute(
+                    "SELECT * FROM jobs WHERE status=%s ORDER BY id DESC LIMIT %s",
+                    (status, limit)).fetchall()
             return conn.execute(
                 "SELECT * FROM jobs ORDER BY id DESC LIMIT %s", (limit,)).fetchall()
 

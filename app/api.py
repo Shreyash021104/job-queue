@@ -5,10 +5,12 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from typing import Literal, Optional
+
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .config import cfg
 from .db import Store
@@ -30,12 +32,15 @@ app = FastAPI(title="jobqueue", lifespan=lifespan)
 
 
 class EnqueueBody(BaseModel):
-    task: str
+    task: str = Field(min_length=1, max_length=200)
     payload: dict = {}
-    queue: str = "default"
+    queue: str = Field("default", min_length=1, max_length=100)
     priority: int = 0
-    max_retries: int = 3
-    delay_seconds: float = 0.0
+    max_retries: int = Field(3, ge=0, le=100)
+    delay_seconds: float = Field(0.0, ge=0)
+
+
+JobStatus = Literal["pending", "blocked", "running", "succeeded", "failed", "dead", "cancelled"]
 
 
 class StepBody(BaseModel):
@@ -72,6 +77,23 @@ async def get_job(job_id: int):
     return jsonable_encoder(job)
 
 
+@app.post("/jobs/{job_id}/retry")
+async def retry_job(job_id: int):
+    """Send a dead-lettered (or cancelled) stand-alone job back to the queue with
+    a fresh retry budget, e.g. after fixing the bug or outage that killed it."""
+    job = _store.retry(job_id)
+    if job:
+        return jsonable_encoder(job)
+    existing = _store.get_job(job_id)
+    if not existing:
+        raise HTTPException(404, "job not found")
+    if existing["workflow_id"]:
+        raise HTTPException(409, "workflow steps cannot be retried individually; "
+                                 "resubmit the workflow")
+    raise HTTPException(409, f"only dead or cancelled jobs can be retried "
+                             f"(job is {existing['status']})")
+
+
 @app.post("/workflows")
 async def submit_workflow(body: WorkflowBody):
     try:
@@ -95,5 +117,5 @@ async def stats():
 
 
 @app.get("/api/jobs")
-async def list_jobs(limit: int = 100):
-    return jsonable_encoder(_store.list_jobs(limit))
+async def list_jobs(limit: int = Query(100, ge=1, le=1000), status: Optional[JobStatus] = None):
+    return jsonable_encoder(_store.list_jobs(limit, status))
