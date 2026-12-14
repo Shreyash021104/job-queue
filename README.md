@@ -2,8 +2,8 @@
 
 A from-scratch background job system — a mini Celery/Sidekiq — built on Postgres:
 concurrent-safe job claiming, retries with exponential backoff, dead-letter handling,
-**heartbeat-based recovery of crashed workers**, and multi-step **DAG workflows** — all
-visible on a live dashboard.
+**heartbeat-based recovery of crashed workers**, **recurring cron jobs**, instant pickup
+via `LISTEN/NOTIFY`, and multi-step **DAG workflows** — all visible on a live dashboard.
 
 <p align="center">
   <img src="docs/demo.gif" alt="Jobs being claimed and processed by a worker pool, retries and dead-lettering, a DAG workflow completing, and a killed worker's job auto-requeued" width="100%" />
@@ -88,6 +88,61 @@ curl -s -X POST localhost:8090/jobs/42/retry          # 409 if the job isn't dea
 curl -s 'localhost:8090/api/jobs?status=dead'         # list the dead-letter queue
 ```
 
+**5. Run jobs on a schedule (cron).** Add `cron=` to a task and the worker registers the
+schedule when it starts. The monitor turns each due schedule into an ordinary job (with
+the same retries, dead-letter and dashboard), so there is no separate beat process to run:
+
+```python
+@task("send_daily_digest", cron="0 8 * * *", queue="emails")   # every day 08:00 UTC
+def send_daily_digest(payload, job):
+    ...
+```
+
+Or create, pause and delete schedules at runtime from the dashboard's **Schedules** panel,
+the API, or Python:
+
+```bash
+curl -s localhost:8090/schedules -H 'content-type: application/json' \
+  -d '{"name":"cleanup","cron":"*/15 * * * *","task":"purge_tmp","queue":"default"}'
+curl -s -X POST  localhost:8090/schedules/cleanup/run                 # one run now
+curl -s -X PATCH localhost:8090/schedules/cleanup -d '{"enabled":false}' \
+  -H 'content-type: application/json'                                 # pause
+curl -s -X DELETE localhost:8090/schedules/cleanup
+```
+
+```python
+from app.client import Client
+Client(DATABASE_URL).schedule("cleanup", "*/15 * * * *", "purge_tmp")
+```
+
+<p align="center">
+  <img src="docs/dashboard-schedules.png" alt="Dashboard Schedules panel: an every-minute schedule and a code-declared daily schedule, each with next run, last run status, Run now, Pause and Delete" width="100%" />
+</p>
+
+How schedules behave, so there are no surprises:
+
+- **Standard 5-field cron, in UTC.** `*`, lists, ranges, steps, `mon-fri`/`jan` names
+  and `@hourly`/`@daily`/`@weekly`/`@monthly`/`@yearly`. Invalid expressions are rejected
+  when you save them (or at import time for `@task(cron=...)`).
+- **Never twice, even with several monitors.** The scheduler locks each due schedule with
+  `FOR UPDATE SKIP LOCKED` and inserts the job and the next fire time in one transaction.
+  Celery's docs ask you to make sure only one beat runs; here a second monitor is safe.
+- **No overlap by default.** If the previous run is still pending or running, the new run
+  is skipped and counted (`allow_overlap=true` to change that).
+- **Missed runs are not replayed in a flood.** If the monitor was down, a schedule fires
+  once to catch up, or not at all if it is more than `SCHEDULE_MAX_LATENESS_SECONDS`
+  (default 600) late. Pausing and resuming starts from the next slot.
+- Schedules declared in code are not auto-deleted when you remove the decorator; delete
+  them from the dashboard or API. A pause from the dashboard survives worker restarts.
+
+**Instant pickup.** Idle workers `LISTEN` on a Postgres channel and a trigger `NOTIFY`s
+them whenever a job becomes pending, so new jobs start in milliseconds instead of waiting
+for the next poll. Polling (`POLL_SECONDS`, default 0.5s) stays on as the fallback and
+for delayed jobs and retries. Measured with `python scripts/bench_latency.py` (40 jobs,
+idle workers, local Postgres 16, 2-vCPU sandbox): **p50 1.9 ms with NOTIFY vs 269 ms
+polling only** (p95 2.8 ms vs 474 ms). Set `LISTEN_NOTIFY=0` to turn it off, e.g. behind
+a transaction-mode PgBouncer, which does not support `LISTEN`.
+
 ## How it compares
 
 | | QForge (this repo) | [Procrastinate](https://procrastinate.readthedocs.io/) | [PgQueuer](https://github.com/janbjorge/PgQueuer) | [River](https://pkg.go.dev/github.com/riverqueue/river) |
@@ -96,6 +151,7 @@ curl -s 'localhost:8090/api/jobs?status=dead'         # list the dead-letter que
 | Storage | Postgres only | Postgres only | Postgres only | Postgres only |
 | Enqueue in your transaction | yes (`app.client.enqueue(conn, ...)`) | yes ([external connection](https://procrastinate.readthedocs.io/en/stable/howto/production/external_connection.html)) | yes (listed in its README) | yes (`InsertTx`) |
 | Crashed-worker recovery | automatic: heartbeat + monitor, with lease fencing | heartbeats detect stalled jobs; you add a periodic task to retry them ([docs](https://procrastinate.readthedocs.io/en/main/howto/production/retry_stalled_jobs.html)) | automatic with `heartbeat_timeout` ([docs](https://janbjorge.github.io/pgqueuer/guides/heartbeat/)) | yes |
+| Recurring cron jobs | yes; safe with several schedulers; editable from the dashboard | yes, `@app.periodic` ([docs](https://procrastinate.readthedocs.io/en/stable/howto/advanced/cron.html)) | yes, `@pgq.schedule` ([docs](https://janbjorge.github.io/pgqueuer/guides/scheduling/)) | not verified |
 | DAG workflows built in | yes | not in the docs we read | not in the docs we read | not verified |
 | Dashboard | built in, with dead-letter retry | not verified | yes (listed in its README) | not verified |
 | Maturity | young, single maintainer | mature | mature | mature |
@@ -219,12 +275,15 @@ and delayed-schedule ordering, **retry→backoff→dead-letter**, **DAG** unbloc
 order and the failure-cancel cascade, **crash recovery** (a stale-heartbeat job is
 requeued and completed by another worker), **lease fencing** (a stale worker's late result is
 ignored), **transactional enqueue** (commit/rollback/invisible-before-commit), **user task
-modules** (loading, fail-fast errors, end-to-end run) and the **retry API**. CI also boots the
+modules** (loading, fail-fast errors, end-to-end run), the **retry API**, the **cron parser**
+and **schedules** (8 concurrent schedulers enqueue a due schedule exactly once, missed-run and
+overlap rules, pause/resume, API), and **LISTEN/NOTIFY** wakeups (with polling set to 30s, a
+new job still starts in under a second). CI also boots the
 full `docker compose` stack and runs a user task through it.
 
 ## Running locally without Docker
 
-Requires Python 3.11+ and PostgreSQL (`brew install postgresql@16 && brew services start
+Requires Python 3.11+ and PostgreSQL 12+ (`brew install postgresql@16 && brew services start
 postgresql@16`).
 
 ```bash
@@ -259,12 +318,12 @@ curl -s localhost:8090/workflows -H 'content-type: application/json' -d '{
 
 ## What I'd change at 10× scale
 
-- **`LISTEN/NOTIFY` instead of polling** so idle workers wake instantly on new jobs rather
-  than polling every 500 ms.
+- ~~`LISTEN/NOTIFY` instead of polling~~ (done: workers wake on NOTIFY, polling is the
+  fallback).
 - **Partition or archive** the `jobs` table by day; move terminal jobs to a history table so
   the hot claimable set stays small.
-- **A separate scheduler** for cron-style recurring jobs (the schema already supports delayed
-  jobs via `scheduled_at`).
+- ~~A scheduler for cron-style recurring jobs~~ (done: `schedules` table, fired by the
+  monitor). Next: per-schedule time zones.
 - **Prometheus metrics** (claim latency, queue depth, retry rate) and alerting on dead-letter
   growth — pair it with the observability pipeline (Project 6).
 - **Priority-fairness** guards so a flood of high-priority jobs can't starve a queue.
