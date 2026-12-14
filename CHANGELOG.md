@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project will use
+[Semantic Versioning](https://semver.org/) from its first tagged release.
+
+## [Unreleased]
+
+### Added
+- Recurring cron jobs: `@task("name", cron="0 8 * * *")` in code, or create, pause,
+  resume, run-now and delete schedules from the dashboard's Schedules panel, the HTTP API
+  (`/schedules`, `/api/schedules`) or `Client.schedule(...)`. Standard 5-field cron in UTC
+  with names and `@daily`-style aliases. Safe with several monitors (no duplicate runs),
+  no overlap by default, missed runs coalesced and capped by `SCHEDULE_MAX_LATENESS_SECONDS`.
+- Jobs enqueued by a schedule carry `schedule_name`, shown on the dashboard.
+- Instant pickup with Postgres `LISTEN/NOTIFY`: idle workers wake when a job becomes
+  pending on their queues (p50 pickup 1.9 ms vs 269 ms polling, `scripts/bench_latency.py`).
+  `LISTEN_NOTIFY=0` turns it off; polling stays as the fallback.
+- `pip-audit` job in CI; issue and pull request templates; this changelog.
+
+### Fixed
+- The worker no longer logs a false "lost lease" warning for a job that simply finished
+  between two heartbeats.
+- Dashboard HTML escaping now covers quotes (values are also placed in attributes).
+
+### Security
+- `certifi` 2026.7.22 -> 2026.11.20 (PYSEC-2026-4320, found by `pip-audit`).
+
+## 2026-12-10
+### Added
+- Bring your own task modules and queues, transactional `enqueue`, dead-letter retry from
+  the API and dashboard, one-command `docker compose up`, lease fencing on worker updates.

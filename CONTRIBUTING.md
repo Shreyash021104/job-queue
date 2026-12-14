@@ -30,6 +30,9 @@ be verified against a real database.
   same `@task("name")` decorator in their own module and run
   `python -m app worker --tasks their.module` (see `examples/`).
 - Any state change a worker makes must stay fenced on `locked_by` (see `tests/test_fencing.py`).
+- The cron scheduler must keep "insert the job" and "move next_run_at" in one transaction
+  under `FOR UPDATE SKIP LOCKED`, so several monitors never double-fire
+  (see `tests/test_schedules.py`).
 - Quick start for contributors: `docker compose up --build`.
 - Keep the worker/monitor/API split — each is launchable via `python -m app <name>` and
   orchestrated by `scripts/devrun.py`.
