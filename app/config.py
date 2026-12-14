@@ -15,6 +15,9 @@ class Config:
     worker_concurrency: int = int(os.getenv("WORKER_CONCURRENCY", "4"))
     heartbeat_seconds: float = float(os.getenv("HEARTBEAT_SECONDS", "2"))
     poll_seconds: float = float(os.getenv("POLL_SECONDS", "0.5"))
+    # Wake idle workers instantly via Postgres LISTEN/NOTIFY. Polling every
+    # POLL_SECONDS stays on as the fallback (and picks up delayed jobs/retries).
+    listen_notify: bool = os.getenv("LISTEN_NOTIFY", "1").lower() not in ("0", "false", "no")
     # Comma-separated queues a worker claims from, and your own task modules to
     # import (each uses @task from app.tasks). CLI flags override these.
     worker_queues: str = os.getenv("WORKER_QUEUES", "default")
@@ -22,6 +25,10 @@ class Config:
 
     # Monitor: a job whose heartbeat is older than this is assumed crashed.
     stale_seconds: int = int(os.getenv("STALE_SECONDS", "10"))
+
+    # Scheduler (runs inside the monitor): a cron run that is later than this
+    # (e.g. the monitor was down) is skipped instead of fired late.
+    schedule_max_lateness_seconds: float = float(os.getenv("SCHEDULE_MAX_LATENESS_SECONDS", "600"))
 
     # Retry backoff: delay = min(base * 2**retry_count, cap)
     backoff_base_seconds: float = float(os.getenv("BACKOFF_BASE_SECONDS", "2"))

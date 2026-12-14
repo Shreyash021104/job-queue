@@ -36,6 +36,18 @@
   button.retry { color:var(--green); cursor:pointer; padding:2px 8px; }
   button.retry:hover { border-color:var(--green); }
   button.retry:disabled { opacity:.5; cursor:default; }
+  .panel + .panel { margin-top:18px; }
+  button.act { cursor:pointer; padding:2px 8px; margin-right:4px; }
+  button.act:hover { border-color:var(--blue); }
+  button.danger { color:var(--red); }
+  button.danger:hover { border-color:var(--red); }
+  .tag { color:var(--purple); font-size:11px; }
+  form.add { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
+  form.add input { background:#0b0e14; color:var(--fg); border:1px solid var(--border); border-radius:6px; font:12px ui-monospace,monospace; padding:5px 8px; min-width:0; }
+  form.add input[name=name], form.add input[name=task] { width:150px; } form.add input[name=cron] { width:120px; }
+  form.add input[name=queue] { width:90px; } form.add input[name=payload] { flex:1; min-width:140px; }
+  form.add button { color:var(--green); cursor:pointer; }
+  .paused { opacity:.55; }
   #toast { position:fixed; right:18px; bottom:18px; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 14px; display:none; }
   @media (max-width:800px){ .cards{grid-template-columns:repeat(3,1fr);} .wrap{padding:16px;} }
 </style>
@@ -50,6 +62,24 @@
     <div class="card"><div class="k" style="color:var(--green)">Succeeded</div><div class="v" id="c-succeeded">–</div></div>
     <div class="card"><div class="k" style="color:var(--amber)">Pending</div><div class="v" id="c-pending">–</div></div>
     <div class="card"><div class="k" style="color:var(--red)">Dead</div><div class="v" id="c-dead">–</div></div>
+  </div>
+
+  <div class="panel" id="schedules">
+    <h2><span>Schedules</span> <span class="muted grow" style="text-transform:none; font-weight:400;">· recurring cron jobs · times in UTC</span></h2>
+    <form class="add" id="add-schedule" aria-label="Add or update a schedule">
+      <input name="name" placeholder="name" required maxlength="200" aria-label="Schedule name" />
+      <input name="cron" placeholder="*/5 * * * *" required maxlength="200" aria-label="Cron expression" />
+      <input name="task" placeholder="task" required maxlength="200" aria-label="Task name" />
+      <input name="queue" placeholder="default" maxlength="100" aria-label="Queue" />
+      <input name="payload" placeholder='payload JSON, e.g. {"kind":"daily"}' aria-label="Payload JSON" />
+      <button type="submit">Save schedule</button>
+    </form>
+    <div class="tablewrap" style="max-height:300px">
+      <table>
+        <thead><tr><th>Name</th><th>Cron</th><th>Task → queue</th><th>Next run</th><th>Last run</th><th>Skipped</th><th></th></tr></thead>
+        <tbody id="sched-rows"></tbody>
+      </table>
+    </div>
   </div>
 
   <div class="panel">
@@ -73,7 +103,8 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-function esc(s){ return (s==null?"":String(s)).replace(/[&<>]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+// Escapes quotes too: values also land inside HTML attributes (data-name, title).
+function esc(s){ return (s==null?"":String(s)).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
 async function refresh() {
   const s = await (await fetch("/api/stats")).json();
@@ -89,7 +120,7 @@ async function refresh() {
   const jobs = await (await fetch("/api/jobs?limit=100" + (f ? "&status=" + encodeURIComponent(f) : ""))).json();
   $("rows").innerHTML = jobs.map(j => `<tr>
     <td class="mono">${j.id}</td>
-    <td class="mono">${esc(j.task)}</td>
+    <td class="mono">${esc(j.task)}${j.schedule_name ? ` <span class="tag" title="enqueued by schedule ${esc(j.schedule_name)}">⏱ ${esc(j.schedule_name)}</span>` : ""}</td>
     <td class="muted">${esc(j.queue)}</td>
     <td class="muted mono">${j.priority}</td>
     <td><span class="badge s-${esc(j.status)}">${esc(j.status)}</span></td>
@@ -100,6 +131,31 @@ async function refresh() {
     <td>${(j.status === "dead" || j.status === "cancelled") && !j.workflow_id
         ? `<button class="retry" data-id="${j.id}" title="Requeue with a fresh retry budget">Retry</button>` : ""}</td>
   </tr>`).join("") || `<tr><td colspan="10" class="muted" style="text-align:center;padding:20px">${f ? "No " + esc(f) + " jobs." : "No jobs yet — enqueue some via the API."}</td></tr>`;
+}
+
+function ago(iso) {
+  if (!iso) return "—";
+  const d = (new Date(iso) - Date.now()) / 1000, a = Math.abs(d);
+  const t = a < 60 ? Math.round(a) + "s" : a < 3600 ? Math.round(a / 60) + "m" : a < 86400 ? (a / 3600).toFixed(1) + "h" : (a / 86400).toFixed(1) + "d";
+  return d >= 0 ? "in " + t : t + " ago";
+}
+function utc(iso) { return iso ? new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC" : ""; }
+
+async function refreshSchedules() {
+  const list = await (await fetch("/api/schedules")).json();
+  $("sched-rows").innerHTML = list.map(s => `<tr class="${s.enabled ? "" : "paused"}">
+    <td class="mono">${esc(s.name)}${s.source === "code" ? ' <span class="tag" title="declared in code with @task(cron=...)">code</span>' : ""}</td>
+    <td class="mono" style="white-space:nowrap">${esc(s.cron)}</td>
+    <td class="mono">${esc(s.task)} <span class="muted">→ ${esc(s.queue)}</span></td>
+    <td title="${utc(s.next_run_at)}">${s.enabled ? ago(s.next_run_at) : '<span class="muted">paused</span>'}</td>
+    <td>${s.last_job_id ? `<span title="${utc(s.last_run_at)}">${ago(s.last_run_at)}</span> <span class="mono muted">#${s.last_job_id}</span> <span class="badge s-${esc(s.last_job_status)}">${esc(s.last_job_status || "gone")}</span>` : '<span class="muted">never</span>'}</td>
+    <td class="mono" title="${esc(s.last_skip_reason || "")}">${s.skipped_runs || 0}</td>
+    <td style="white-space:nowrap">
+      <button class="act" data-act="run" data-name="${esc(s.name)}" title="Enqueue one run now; the timetable is unchanged">Run now</button>
+      <button class="act" data-act="${s.enabled ? "pause" : "resume"}" data-name="${esc(s.name)}">${s.enabled ? "Pause" : "Resume"}</button>
+      <button class="act danger" data-act="delete" data-name="${esc(s.name)}">Delete</button>
+    </td>
+  </tr>`).join("") || `<tr><td colspan="7" class="muted" style="text-align:center;padding:16px">No schedules yet. Add one above, or declare one in code with <code>@task("name", cron="0 3 * * *")</code>.</td></tr>`;
 }
 
 function toast(msg) {
@@ -115,9 +171,38 @@ $("rows").addEventListener("click", async (e) => {
   toast(r.ok ? `Job ${b.dataset.id} requeued` : `Retry failed: ${body.detail || r.status}`);
   refresh();
 });
+$("sched-rows").addEventListener("click", async (e) => {
+  const b = e.target.closest("button.act"); if (!b) return;
+  const name = b.dataset.name, act = b.dataset.act, url = "/schedules/" + encodeURIComponent(name);
+  if (act === "delete" && !confirm(`Delete schedule "${name}"? Jobs it already enqueued are kept.`)) return;
+  b.disabled = true;
+  const r = act === "run" ? await fetch(url + "/run", { method: "POST" })
+          : act === "delete" ? await fetch(url, { method: "DELETE" })
+          : await fetch(url, { method: "PATCH", headers: { "content-type": "application/json" },
+                               body: JSON.stringify({ enabled: act === "resume" }) });
+  const body = r.status === 204 ? {} : await r.json().catch(() => ({}));
+  toast(!r.ok ? `Failed: ${body.detail || r.status}`
+      : act === "run" ? `${name}: enqueued job ${body.id}` : `${name}: ${act}d`);
+  refreshSchedules(); refresh();
+});
+$("add-schedule").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  let payload = {};
+  try { payload = f.get("payload") ? JSON.parse(f.get("payload")) : {}; }
+  catch { toast("Payload must be valid JSON"); return; }
+  const r = await fetch("/schedules", { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: f.get("name"), cron: f.get("cron"), task: f.get("task"),
+                           queue: f.get("queue") || "default", payload }) });
+  const body = await r.json().catch(() => ({}));
+  if (r.ok) { toast(`Saved ${body.name}: next run ${ago(body.next_run_at)}`); e.target.reset(); }
+  else toast(`Not saved: ${typeof body.detail === "string" ? body.detail : (body.detail || [])[0]?.msg || r.status}`);
+  refreshSchedules();
+});
 $("f-status").addEventListener("change", refresh);
-refresh();
+refresh(); refreshSchedules();
 setInterval(refresh, 1000);
+setInterval(refreshSchedules, 2000);
 </script>
 </body>
 </html>

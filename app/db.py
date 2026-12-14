@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import json
 import math
+from datetime import datetime
 from typing import Any, Optional
 
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
+
+from .cron import CronError, parse as parse_cron
 
 # Job lifecycle:
 #   pending   → claimable now (scheduled_at <= now)
@@ -24,7 +27,12 @@ from psycopg_pool import ConnectionPool
 #   dead      → exhausted retries → dead-letter
 #   cancelled → a DAG step whose upstream failed
 
+NOTIFY_CHANNEL = "qforge_jobs"
+
 SCHEMA = """
+-- Several processes (api, monitor, workers) migrate on startup; serialise them.
+SELECT pg_advisory_xact_lock(727274);
+
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE TABLE IF NOT EXISTS workflows (
@@ -65,7 +73,48 @@ CREATE INDEX IF NOT EXISTS jobs_claim_idx
 CREATE INDEX IF NOT EXISTS jobs_hb_idx
   ON jobs (heartbeat_at) WHERE status = 'running';
 CREATE INDEX IF NOT EXISTS jobs_wf_idx ON jobs (workflow_id);
+
+-- Recurring (cron) jobs. One row per schedule; the monitor's scheduler tick turns
+-- due rows into ordinary jobs. See Store.tick_schedules for the no-duplicates rule.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS schedule_name text;
+
+CREATE TABLE IF NOT EXISTS schedules (
+  name             text PRIMARY KEY,
+  cron             text NOT NULL,
+  task             text NOT NULL,
+  payload          jsonb NOT NULL DEFAULT '{}',
+  queue            text NOT NULL DEFAULT 'default',
+  priority         int  NOT NULL DEFAULT 0,
+  max_retries      int  NOT NULL DEFAULT 3,
+  allow_overlap    boolean NOT NULL DEFAULT false,
+  enabled          boolean NOT NULL DEFAULT true,
+  source           text NOT NULL DEFAULT 'api',     -- api | code
+  next_run_at      timestamptz NOT NULL,
+  last_run_at      timestamptz,
+  last_job_id      bigint,
+  skipped_runs     int  NOT NULL DEFAULT 0,
+  last_skip_reason text,
+  created_at       timestamptz NOT NULL DEFAULT now(),
+  updated_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS schedules_due_idx ON schedules (next_run_at) WHERE enabled;
+
+-- Instant pickup: whenever a job becomes 'pending' (new, retried, requeued, DAG
+-- step unblocked, cron fired) tell listening workers which queue has work.
+-- NOTIFY is transactional: it is delivered only when the enqueuing transaction
+-- commits, so a worker is never woken for a job it can't see yet.
+CREATE OR REPLACE FUNCTION qforge_notify_job() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_notify('qforge_jobs', NEW.queue);
+  RETURN NULL;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS jobs_notify ON jobs;
+CREATE TRIGGER jobs_notify AFTER INSERT OR UPDATE OF status ON jobs
+  FOR EACH ROW WHEN (NEW.status = 'pending') EXECUTE FUNCTION qforge_notify_job();
 """
+
+# Job statuses that mean "a previous run of this schedule hasn't finished yet".
+ACTIVE_STATUSES = ("pending", "running", "failed", "blocked")
 
 
 ENQUEUE_SQL = """INSERT INTO jobs (task, payload, queue, priority, max_retries, scheduled_at)
@@ -315,6 +364,173 @@ class Store:
                WHERE workflow_id=%s AND status IN ('blocked','pending')""",
             (workflow_id,))
         conn.execute("UPDATE workflows SET status='failed' WHERE id=%s", (workflow_id,))
+
+    # ── Recurring (cron) schedules ─────────────────────────────────────────
+    SCHEDULE_FIELDS = ("cron", "task", "payload", "queue", "priority", "max_retries",
+                       "allow_overlap")
+
+    @staticmethod
+    def _validate_schedule(name: str, cron: str, task: str, max_retries: int) -> None:
+        if not name or not isinstance(name, str) or len(name) > 200:
+            raise ValueError("schedule name must be 1-200 characters")
+        if not task or not isinstance(task, str):
+            raise ValueError("task must be a non-empty string")
+        if max_retries < 0:
+            raise ValueError("max_retries must be >= 0")
+        try:
+            parse_cron(cron)
+        except CronError as e:
+            raise ValueError(f"invalid cron expression: {e}") from e
+
+    def upsert_schedule(self, name: str, cron: str, task: str, payload: dict | None = None, *,
+                        queue: str = "default", priority: int = 0, max_retries: int = 3,
+                        allow_overlap: bool = False, enabled: bool = True,
+                        source: str = "api", keep_enabled: bool = False) -> dict:
+        """Create or update a schedule by name. Changing the cron expression
+        recomputes the next run; other edits keep it. With keep_enabled (used when
+        workers sync schedules declared in code) an existing schedule keeps its
+        paused/enabled state, so a pause from the dashboard survives restarts."""
+        self._validate_schedule(name, cron, task, max_retries)
+        with self.pool.connection() as conn:
+            now = conn.execute("SELECT now() AS now").fetchone()["now"]
+            nxt = parse_cron(cron).next_after(now)
+            enabled_sql = "schedules.enabled" if keep_enabled else "EXCLUDED.enabled"
+            return conn.execute(
+                f"""INSERT INTO schedules (name, cron, task, payload, queue, priority,
+                                           max_retries, allow_overlap, enabled, source, next_run_at)
+                    VALUES (%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (name) DO UPDATE SET
+                      next_run_at = CASE WHEN schedules.cron IS DISTINCT FROM EXCLUDED.cron
+                                         THEN EXCLUDED.next_run_at ELSE schedules.next_run_at END,
+                      cron = EXCLUDED.cron, task = EXCLUDED.task, payload = EXCLUDED.payload,
+                      queue = EXCLUDED.queue, priority = EXCLUDED.priority,
+                      max_retries = EXCLUDED.max_retries, allow_overlap = EXCLUDED.allow_overlap,
+                      enabled = {enabled_sql}, source = EXCLUDED.source, updated_at = now()
+                    RETURNING *""",
+                (name, cron, task, json.dumps(payload or {}), queue, priority, max_retries,
+                 allow_overlap, enabled, source, nxt),
+            ).fetchone()
+
+    def sync_code_schedules(self, specs: dict[str, dict]) -> list[str]:
+        """Upsert schedules declared in code with @task(..., cron=...)."""
+        for name, spec in specs.items():
+            self.upsert_schedule(name, source="code", keep_enabled=True, **spec)
+        return sorted(specs)
+
+    def list_schedules(self) -> list[dict]:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                """SELECT s.*, j.status AS last_job_status
+                   FROM schedules s LEFT JOIN jobs j ON j.id = s.last_job_id
+                   ORDER BY s.name""").fetchall()
+
+    def get_schedule(self, name: str) -> Optional[dict]:
+        with self.pool.connection() as conn:
+            return conn.execute(
+                """SELECT s.*, j.status AS last_job_status
+                   FROM schedules s LEFT JOIN jobs j ON j.id = s.last_job_id
+                   WHERE s.name = %s""", (name,)).fetchone()
+
+    def set_schedule_enabled(self, name: str, enabled: bool) -> Optional[dict]:
+        """Pause or resume. Resuming starts from the next fire time after now, so
+        runs missed while paused are not replayed."""
+        with self.pool.connection() as conn:
+            s = conn.execute("SELECT * FROM schedules WHERE name=%s FOR UPDATE",
+                             (name,)).fetchone()
+            if s is None:
+                return None
+            now = conn.execute("SELECT now() AS now").fetchone()["now"]
+            nxt = parse_cron(s["cron"]).next_after(now) if enabled and not s["enabled"] \
+                else s["next_run_at"]
+            return conn.execute(
+                """UPDATE schedules SET enabled=%s, next_run_at=%s, updated_at=now()
+                   WHERE name=%s RETURNING *""", (enabled, nxt, name)).fetchone()
+
+    def delete_schedule(self, name: str) -> bool:
+        """Remove a schedule. Jobs it already enqueued are left alone."""
+        with self.pool.connection() as conn:
+            return conn.execute("DELETE FROM schedules WHERE name=%s RETURNING name",
+                                (name,)).fetchone() is not None
+
+    @staticmethod
+    def _enqueue_for_schedule(conn, s: dict) -> dict:
+        return conn.execute(
+            """INSERT INTO jobs (task, payload, queue, priority, max_retries, schedule_name)
+               VALUES (%s, %s::jsonb, %s, %s, %s, %s) RETURNING *""",
+            (s["task"], json.dumps(s["payload"]), s["queue"], s["priority"],
+             s["max_retries"], s["name"]),
+        ).fetchone()
+
+    def run_schedule_now(self, name: str) -> Optional[dict]:
+        """Enqueue one run immediately (e.g. to test it). The regular timetable
+        is unchanged. Returns the new job, or None if no such schedule."""
+        with self.pool.connection() as conn:
+            s = conn.execute("SELECT * FROM schedules WHERE name=%s FOR UPDATE",
+                             (name,)).fetchone()
+            if s is None:
+                return None
+            job = self._enqueue_for_schedule(conn, s)
+            conn.execute("""UPDATE schedules SET last_run_at=now(), last_job_id=%s,
+                                   updated_at=now() WHERE name=%s""", (job["id"], name))
+            return job
+
+    def tick_schedules(self, max_lateness_seconds: float = 600, limit: int = 100) -> list[dict]:
+        """Turn every due schedule into a job, then move it to its next fire time.
+
+        No duplicates, even with several monitors running: each due row is locked
+        with FOR UPDATE SKIP LOCKED (the same trick as claiming a job), and the job
+        INSERT plus the next_run_at UPDATE commit in ONE transaction. A second
+        scheduler either skips the locked row or, once it is committed, no longer
+        sees it as due.
+
+        Missed runs (scheduler down) are coalesced: at most one catch-up run, and
+        none at all if it is more than max_lateness_seconds late. A schedule with
+        allow_overlap=false skips a run while its previous job is still pending or
+        running. Returns one dict per due schedule: {name, job_id | None, skipped}."""
+        out: list[dict] = []
+        with self.pool.connection() as conn:
+            due = conn.execute(
+                """SELECT * FROM schedules
+                   WHERE enabled AND next_run_at <= now()
+                   ORDER BY next_run_at
+                   FOR UPDATE SKIP LOCKED
+                   LIMIT %s""", (limit,)).fetchall()
+            if not due:
+                return out
+            now: datetime = conn.execute("SELECT now() AS now").fetchone()["now"]
+            for s in due:
+                try:
+                    nxt = parse_cron(s["cron"]).next_after(now)
+                except CronError as e:   # edited by hand into something invalid
+                    conn.execute("""UPDATE schedules SET enabled=false, last_skip_reason=%s,
+                                           updated_at=now() WHERE name=%s""",
+                                 (f"disabled: invalid cron ({e})", s["name"]))
+                    out.append({"name": s["name"], "job_id": None, "skipped": "invalid cron"})
+                    continue
+                late = (now - s["next_run_at"]).total_seconds()
+                skip = None
+                if late > max_lateness_seconds:
+                    skip = (f"missed run at {s['next_run_at']:%Y-%m-%d %H:%M} UTC "
+                            f"({int(late)}s late, limit {int(max_lateness_seconds)}s)")
+                elif not s["allow_overlap"] and s["last_job_id"] is not None:
+                    prev = conn.execute("SELECT status FROM jobs WHERE id=%s",
+                                        (s["last_job_id"],)).fetchone()
+                    if prev and prev["status"] in ACTIVE_STATUSES:
+                        skip = f"previous run (job {s['last_job_id']}) still {prev['status']}"
+                if skip:
+                    conn.execute(
+                        """UPDATE schedules SET next_run_at=%s, skipped_runs=skipped_runs+1,
+                                  last_skip_reason=%s, updated_at=now() WHERE name=%s""",
+                        (nxt, skip, s["name"]))
+                    out.append({"name": s["name"], "job_id": None, "skipped": skip})
+                    continue
+                job = self._enqueue_for_schedule(conn, s)
+                conn.execute(
+                    """UPDATE schedules SET next_run_at=%s, last_run_at=now(), last_job_id=%s,
+                              updated_at=now() WHERE name=%s""",
+                    (nxt, job["id"], s["name"]))
+                out.append({"name": s["name"], "job_id": job["id"], "skipped": None})
+        return out
 
     # ── Reads for the API / dashboard ──────────────────────────────────────
     def get_job(self, job_id: int) -> Optional[dict]:

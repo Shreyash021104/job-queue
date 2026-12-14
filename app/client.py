@@ -26,6 +26,11 @@ Two ways to add a job:
            job = qc.enqueue("resize_image", {"path": "/uploads/a.png"}, queue="media")
 
 Both return the inserted job row as a dict (id, status, scheduled_at, ...).
+
+3. **On a schedule**: `Client(DATABASE_URL).schedule("nightly_report", "0 3 * * *",
+   "build_report", {"kind": "daily"})` creates or updates a recurring job (UTC).
+   The monitor process fires it; you can also declare it in code with
+   `@task("build_report", cron="0 3 * * *")`.
 """
 from __future__ import annotations
 
@@ -33,7 +38,7 @@ from typing import Any, Optional
 
 import psycopg
 
-from .db import enqueue_in
+from .db import Store, enqueue_in
 
 __all__ = ["enqueue", "Client"]
 
@@ -55,6 +60,16 @@ class Client:
     def enqueue(self, task: str, payload: Optional[dict] = None, **opts: Any) -> dict[str, Any]:
         with psycopg.connect(self._conninfo) as conn:
             return enqueue_in(conn, task, payload, **opts)
+
+    def schedule(self, name: str, cron: str, task: str, payload: Optional[dict] = None,
+                 **opts: Any) -> dict[str, Any]:
+        """Create or update the recurring schedule `name` (cron in UTC). Options:
+        queue, priority, max_retries, allow_overlap, enabled."""
+        store = Store(self._conninfo)
+        try:
+            return store.upsert_schedule(name, cron, task, payload, **opts)
+        finally:
+            store.close()
 
     def __enter__(self) -> "Client":
         return self

@@ -1,4 +1,5 @@
-"""Example of YOUR OWN task module. Nothing in QForge needs to change to run it:
+"""Example of YOUR OWN task module, including one recurring (cron) task. Nothing in
+QForge needs to change to run it:
 
     python -m app worker --tasks examples.email_tasks --queues default,emails
 
@@ -20,3 +21,12 @@ def send_welcome_email(payload: dict, job: dict) -> dict:
     # A real app would call its mail provider here. We just log it.
     print(f"  -> would send welcome email to {email} (attempt {job['attempts']})", flush=True)
     return {"sent_to": email}
+
+
+@task("send_daily_digest", cron="0 8 * * *", queue="emails", payload={"list": "all-users"})
+def send_daily_digest(payload: dict, job: dict) -> dict:
+    """A recurring job: the worker registers this schedule when it starts, and the
+    monitor enqueues it every day at 08:00 UTC. Click "Run now" on the dashboard's
+    Schedules panel to try it without waiting."""
+    print(f"  -> would send the daily digest to list {payload.get('list')!r}", flush=True)
+    return {"digest_for": payload.get("list")}

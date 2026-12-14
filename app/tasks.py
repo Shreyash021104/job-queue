@@ -9,15 +9,22 @@ import importlib
 import time
 from typing import Any, Callable, Iterable
 
+from .cron import CronError, parse as parse_cron
+
 Handler = Callable[[dict, dict], Any]
 TASKS: dict[str, Handler] = {}
+# Recurring schedules declared in code: {schedule name: upsert_schedule kwargs}.
+# Workers write these to the schedules table at startup.
+PERIODIC: dict[str, dict] = {}
 
 
 class TaskLoadError(RuntimeError):
     """A user task module could not be imported or registered nothing usable."""
 
 
-def task(name: str) -> Callable[[Handler], Handler]:
+def task(name: str, *, cron: str | None = None, payload: dict | None = None,
+         queue: str = "default", priority: int = 0, max_retries: int = 3,
+         allow_overlap: bool = False) -> Callable[[Handler], Handler]:
     """Register `fn` as the handler for jobs whose `task` field equals `name`.
 
     Use it from your own module, then start a worker with `--tasks your.module`:
@@ -27,9 +34,24 @@ def task(name: str) -> Callable[[Handler], Handler]:
         @task("send_welcome_email")
         def send_welcome_email(payload, job):
             ...
+
+    Pass `cron=` to also run it on a schedule (UTC). The schedule is named after
+    the task and is created/updated when a worker loading this module starts:
+
+        @task("nightly_report", cron="0 3 * * *", queue="reports")
+        def nightly_report(payload, job):
+            ...
     """
     if not name or not isinstance(name, str):
         raise ValueError("task name must be a non-empty string")
+    if cron is not None:
+        try:
+            parse_cron(cron)          # fail at import time, not at 3am
+        except CronError as e:
+            raise ValueError(f"task {name!r}: invalid cron expression: {e}") from e
+        PERIODIC[name] = {"cron": cron, "task": name, "payload": payload or {},
+                          "queue": queue, "priority": priority,
+                          "max_retries": max_retries, "allow_overlap": allow_overlap}
 
     def deco(fn: Handler) -> Handler:
         existing = TASKS.get(name)

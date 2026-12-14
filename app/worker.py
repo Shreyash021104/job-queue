@@ -1,6 +1,10 @@
 """Worker pool: N threads that each claim a job, run its handler, and report
 success/failure. A single background thread sends heartbeats for every in-flight
-job, so the crash-monitor can tell a live-but-slow worker from a dead one."""
+job, so the crash-monitor can tell a live-but-slow worker from a dead one.
+
+Idle workers don't just poll: a listener thread holds one Postgres connection
+with LISTEN qforge_jobs and wakes them the moment a job becomes pending on one
+of their queues. Polling stays as the fallback (lost connection, delayed jobs)."""
 from __future__ import annotations
 
 import argparse
@@ -11,23 +15,68 @@ import sys
 import threading
 import time
 
+import psycopg
+
 from .config import cfg
-from .db import Store, backoff_delay
-from .tasks import TASKS, TaskLoadError, load_task_modules, parse_module_list
+from .db import NOTIFY_CHANNEL, Store, backoff_delay
+from .tasks import PERIODIC, TASKS, TaskLoadError, load_task_modules, parse_module_list
 
 
 class WorkerPool:
-    def __init__(self, store: Store, concurrency: int, queues: list[str] | None = None):
+    def __init__(self, store: Store, concurrency: int, queues: list[str] | None = None, *,
+                 database_url: str | None = None, listen: bool | None = None,
+                 poll_seconds: float | None = None):
         self.store = store
         self.concurrency = concurrency
         self.queues = queues or ["default"]
         self.base_id = f"{socket.gethostname()}-{os.getpid()}"
+        self.poll_seconds = cfg.poll_seconds if poll_seconds is None else poll_seconds
+        self.listen = cfg.listen_notify if listen is None else listen
+        self._conninfo = (database_url or cfg.database_url).replace("postgres://", "postgresql://", 1)
         self._stop = threading.Event()
         self._inflight: dict[int, str] = {}   # job_id -> worker_id
         self._lock = threading.Lock()
+        # Wake-ups: a generation counter guarded by a condition. A worker notes the
+        # generation BEFORE it tries to claim and only sleeps if nothing new has
+        # been announced since, so a NOTIFY that lands between "claim found
+        # nothing" and "go to sleep" is never lost.
+        self._wake = threading.Condition()
+        self._gen = 0
+        self.listening = threading.Event()    # set while LISTEN is active
 
     def stop(self) -> None:
         self._stop.set()
+        self.wake()
+
+    def wake(self) -> None:
+        with self._wake:
+            self._gen += 1
+            self._wake.notify_all()
+
+    def _idle_wait(self, seen_gen: int) -> None:
+        with self._wake:
+            if self._gen == seen_gen and not self._stop.is_set():
+                self._wake.wait(self.poll_seconds)
+
+    # ── LISTEN/NOTIFY: wake idle workers when a job lands on our queues ────
+    def _listen_loop(self) -> None:
+        queues = set(self.queues)
+        while not self._stop.is_set():
+            try:
+                with psycopg.connect(self._conninfo, autocommit=True) as conn:
+                    conn.execute(f"LISTEN {NOTIFY_CHANNEL}")
+                    self.listening.set()
+                    self.wake()          # catch anything enqueued while we were away
+                    while not self._stop.is_set():
+                        for n in conn.notifies(timeout=1.0):
+                            if n.payload in queues:
+                                self.wake()
+            except Exception as e:  # noqa: BLE001 - fall back to polling, retry later
+                self.listening.clear()
+                print(f"[{self.base_id}] LISTEN connection lost ({e}); polling every "
+                      f"{self.poll_seconds}s until it reconnects", flush=True)
+                self._stop.wait(2)
+        self.listening.clear()
 
     # ── heartbeat: keep every in-flight job marked alive ───────────────────
     def _heartbeat_loop(self) -> None:
@@ -36,12 +85,18 @@ class WorkerPool:
                 inflight = list(self._inflight.items())
             for job_id, wid in inflight:
                 try:
-                    if not self.store.heartbeat(job_id, wid):
+                    if not self.store.heartbeat(job_id, wid) and self._still_inflight(job_id, wid):
+                        # (a job that simply finished between our snapshot and the
+                        # UPDATE is not a lost lease, so we re-check before warning)
                         print(f"[{wid}] lost lease on job {job_id} (requeued by monitor); "
                               f"its result will be discarded", flush=True)
                 except Exception:  # noqa: BLE001
                     pass
             self._stop.wait(cfg.heartbeat_seconds)
+
+    def _still_inflight(self, job_id: int, worker_id: str) -> bool:
+        with self._lock:
+            return self._inflight.get(job_id) == worker_id
 
     def _run_job(self, worker_id: str, job: dict) -> None:
         job_id = job["id"]
@@ -77,6 +132,7 @@ class WorkerPool:
     def _worker_loop(self, n: int) -> None:
         worker_id = f"{self.base_id}-w{n}"
         while not self._stop.is_set():
+            seen_gen = self._gen
             try:
                 job = self.store.claim(worker_id, self.queues)
             except Exception as e:  # noqa: BLE001
@@ -84,20 +140,25 @@ class WorkerPool:
                 self._stop.wait(1)
                 continue
             if job is None:
-                self._stop.wait(cfg.poll_seconds)
+                self._idle_wait(seen_gen)
                 continue
             self._run_job(worker_id, job)
 
     def run(self) -> None:
         threads = [threading.Thread(target=self._heartbeat_loop, daemon=True)]
+        if self.listen:
+            threads.append(threading.Thread(target=self._listen_loop, daemon=True))
         for n in range(self.concurrency):
             threads.append(threading.Thread(target=self._worker_loop, args=(n,), daemon=True))
         for t in threads:
             t.start()
         print(f"worker pool up: {self.concurrency} workers on {self.queues}; "
+              f"wakeups: {'LISTEN/NOTIFY + ' if self.listen else ''}poll {self.poll_seconds}s; "
               f"tasks: {', '.join(sorted(TASKS))}", flush=True)
         while not self._stop.is_set():
             time.sleep(0.3)
+        for t in threads:
+            t.join(timeout=2)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -134,6 +195,9 @@ def run(argv: list[str] | None = None) -> None:
 
     store = Store(cfg.database_url)
     store.migrate()
+    if PERIODIC:
+        names = store.sync_code_schedules(PERIODIC)
+        print(f"registered {len(names)} schedule(s) from code: {', '.join(names)}", flush=True)
     pool = WorkerPool(store, concurrency, queues)
 
     def stop(*_):

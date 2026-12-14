@@ -7,7 +7,7 @@ from pathlib import Path
 
 from typing import Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Path as PathParam, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -55,6 +55,25 @@ class StepBody(BaseModel):
 class WorkflowBody(BaseModel):
     name: str
     steps: list[StepBody]
+
+
+class ScheduleBody(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    cron: str = Field(min_length=1, max_length=200, examples=["*/5 * * * *", "@daily"])
+    task: str = Field(min_length=1, max_length=200)
+    payload: dict = {}
+    queue: str = Field("default", min_length=1, max_length=100)
+    priority: int = 0
+    max_retries: int = Field(3, ge=0, le=100)
+    allow_overlap: bool = False
+    enabled: bool = True
+
+
+class ScheduleState(BaseModel):
+    enabled: bool
+
+
+ScheduleName = PathParam(min_length=1, max_length=200)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -119,3 +138,54 @@ async def stats():
 @app.get("/api/jobs")
 async def list_jobs(limit: int = Query(100, ge=1, le=1000), status: Optional[JobStatus] = None):
     return jsonable_encoder(_store.list_jobs(limit, status))
+
+
+# ── Recurring (cron) schedules ────────────────────────────────────────────
+@app.get("/api/schedules")
+async def list_schedules():
+    return jsonable_encoder(_store.list_schedules())
+
+
+@app.post("/schedules")
+async def upsert_schedule(body: ScheduleBody):
+    """Create a schedule, or replace the one with the same name. Cron is UTC."""
+    existed = _store.get_schedule(body.name) is not None
+    try:
+        s = _store.upsert_schedule(body.name, body.cron, body.task, body.payload,
+                                   queue=body.queue, priority=body.priority,
+                                   max_retries=body.max_retries,
+                                   allow_overlap=body.allow_overlap, enabled=body.enabled)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return JSONResponse(jsonable_encoder(s), status_code=200 if existed else 201)
+
+
+@app.get("/schedules/{name}")
+async def get_schedule(name: str = ScheduleName):
+    s = _store.get_schedule(name)
+    if not s:
+        raise HTTPException(404, "schedule not found")
+    return jsonable_encoder(s)
+
+
+@app.patch("/schedules/{name}")
+async def pause_or_resume_schedule(body: ScheduleState, name: str = ScheduleName):
+    s = _store.set_schedule_enabled(name, body.enabled)
+    if not s:
+        raise HTTPException(404, "schedule not found")
+    return jsonable_encoder(s)
+
+
+@app.post("/schedules/{name}/run")
+async def run_schedule_now(name: str = ScheduleName):
+    """Enqueue one run right now without changing the timetable."""
+    job = _store.run_schedule_now(name)
+    if not job:
+        raise HTTPException(404, "schedule not found")
+    return JSONResponse(jsonable_encoder(job), status_code=201)
+
+
+@app.delete("/schedules/{name}", status_code=204)
+async def delete_schedule(name: str = ScheduleName):
+    if not _store.delete_schedule(name):
+        raise HTTPException(404, "schedule not found")
