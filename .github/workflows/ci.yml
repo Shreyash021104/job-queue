@@ -118,6 +118,24 @@ jobs:
             echo "ci-every-minute last job: $st"; [ "$st" = succeeded ] && break; sleep 1
           done
           [ "$st" = succeeded ]
+      - name: API tokens (admin vs read-only) on a second API instance
+        run: |
+          set -euo pipefail
+          ADMIN=$(docker compose run --rm -T --no-deps api token)
+          READ=$(docker compose run --rm -T --no-deps api token)
+          docker compose run -d --name qf-auth -p 127.0.0.1:8091:8090 \
+            -e ALLOW_NO_AUTH=0 -e API_TOKEN="$ADMIN" -e API_READ_TOKEN="$READ" api
+          for i in $(seq 1 30); do curl -sf localhost:8091/healthz && break; sleep 1; done
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          [ "$(code localhost:8091/api/stats)" = 401 ]
+          [ "$(code -H "Authorization: Bearer $READ" localhost:8091/api/stats)" = 200 ]
+          [ "$(code -H "Authorization: Bearer $READ" -H 'content-type: application/json' \
+                -d '{"task":"echo"}' localhost:8091/jobs)" = 403 ]
+          [ "$(code -H "Authorization: Bearer $ADMIN" -H 'content-type: application/json' \
+                -d '{"task":"echo"}' localhost:8091/jobs)" = 201 ]
+          # Open mode on a public interface without the opt-in must refuse to start.
+          if docker compose run --rm -T --no-deps -e ALLOW_NO_AUTH=0 api; then exit 1; fi
+          docker rm -f qf-auth
       - name: Logs on failure
         if: failure()
         run: docker compose logs --no-color
