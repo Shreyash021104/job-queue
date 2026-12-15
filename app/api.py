@@ -10,6 +10,7 @@ import base64
 import hashlib
 import logging
 import re
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -175,6 +176,17 @@ async def get_job(job_id: int, _: Role = Read):
     return jsonable_encoder(job)
 
 
+@app.get("/jobs/{job_id}/events")
+async def job_events(job_id: int, limit: int = Query(500, ge=1, le=5000), _: Role = Read):
+    """The job's history, oldest first: enqueued, started, failed (with the error
+    and when it will retry), dead, retried, succeeded... one row per status change,
+    each with the attempt number, worker and run duration. Jobs created before
+    history existed (or before upgrading) return only the changes since then."""
+    if not _store.get_job(job_id):
+        raise HTTPException(404, "job not found")
+    return jsonable_encoder(_store.job_events(job_id, limit))
+
+
 @app.post("/jobs/{job_id}/retry")
 async def retry_job(job_id: int, _: Role = Admin):
     """Send a dead-lettered (or cancelled) stand-alone job back to the queue with
@@ -202,7 +214,8 @@ async def submit_workflow(body: WorkflowBody, _: Role = Admin):
 
 
 @app.get("/workflows/{workflow_id}")
-async def get_workflow(workflow_id: str, _: Role = Read):
+async def get_workflow(workflow_id: uuid.UUID, _: Role = Read):
+    # Typed as UUID so a malformed id is a clean 422, not a database error (500).
     wf = _store.get_workflow(workflow_id)
     if not wf:
         raise HTTPException(404, "workflow not found")
@@ -216,8 +229,10 @@ async def stats(_: Role = Read):
 
 @app.get("/api/jobs")
 async def list_jobs(limit: int = Query(100, ge=1, le=1000), status: Optional[JobStatus] = None,
+                    task: Optional[str] = Query(None, max_length=200),
+                    queue: Optional[str] = Query(None, max_length=100),
                     _: Role = Read):
-    return jsonable_encoder(_store.list_jobs(limit, status))
+    return jsonable_encoder(_store.list_jobs(limit, status, task=task, queue=queue))
 
 
 # ── Recurring (cron) schedules ────────────────────────────────────────────

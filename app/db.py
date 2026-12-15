@@ -111,7 +111,75 @@ END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS jobs_notify ON jobs;
 CREATE TRIGGER jobs_notify AFTER INSERT OR UPDATE OF status ON jobs
   FOR EACH ROW WHEN (NEW.status = 'pending') EXECUTE FUNCTION qforge_notify_job();
+
+-- Job history: one row per status change, written by a trigger so that EVERY code
+-- path (API, transactional enqueue from user code, retries, crash requeue, DAG
+-- unblocking, cron) is recorded the same way and none can forget to log. The jobs
+-- row keeps only the latest error; job_events keeps every attempt's error, worker,
+-- duration and retry time. ON DELETE CASCADE: deleting a job deletes its history.
+CREATE TABLE IF NOT EXISTS job_events (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  job_id      bigint NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  at          timestamptz NOT NULL DEFAULT clock_timestamp(),
+  kind        text NOT NULL,        -- see qforge_job_event() below
+  from_status text,
+  to_status   text NOT NULL,
+  attempt     int  NOT NULL DEFAULT 0,
+  worker      text,
+  error       text,
+  retry_at    timestamptz,
+  duration_ms double precision
+);
+CREATE INDEX IF NOT EXISTS job_events_job_idx ON job_events (job_id, id);
+
+CREATE OR REPLACE FUNCTION qforge_job_event() RETURNS trigger AS $$
+DECLARE
+  k text;
+  dur double precision;
+BEGIN
+  -- Opt out per database or role: ALTER DATABASE mydb SET qforge.history = 'off';
+  IF current_setting('qforge.history', true) = 'off' THEN
+    RETURN NULL;
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    INSERT INTO job_events (job_id, kind, to_status, attempt)
+    VALUES (NEW.id, 'enqueued', NEW.status, NEW.attempts);
+    RETURN NULL;
+  END IF;
+  IF NEW.status IS NOT DISTINCT FROM OLD.status THEN
+    RETURN NULL;
+  END IF;
+  k := CASE
+    WHEN OLD.status = 'pending'  AND NEW.status = 'running'   THEN 'started'
+    WHEN OLD.status = 'running'  AND NEW.status = 'succeeded' THEN 'succeeded'
+    WHEN OLD.status = 'running'  AND NEW.status = 'pending'   THEN 'failed'      -- will retry
+    WHEN OLD.status = 'running'  AND NEW.status = 'dead'      THEN 'dead'
+    WHEN OLD.status = 'blocked'  AND NEW.status = 'pending'   THEN 'unblocked'
+    WHEN OLD.status IN ('dead', 'cancelled') AND NEW.status = 'pending' THEN 'retried'
+    WHEN NEW.status = 'cancelled' THEN 'cancelled'
+    WHEN NEW.status = 'dead'      THEN 'dead'
+    ELSE 'status_changed'
+  END;
+  IF OLD.status = 'running' AND OLD.started_at IS NOT NULL THEN
+    dur := extract(epoch FROM clock_timestamp() - OLD.started_at) * 1000;
+  END IF;
+  INSERT INTO job_events (job_id, kind, from_status, to_status, attempt, worker,
+                          error, retry_at, duration_ms)
+  VALUES (NEW.id, k, OLD.status, NEW.status, NEW.attempts,
+          COALESCE(NEW.locked_by, OLD.locked_by),
+          CASE WHEN k IN ('failed', 'dead') THEN NEW.last_error END,
+          CASE WHEN k = 'failed' THEN NEW.scheduled_at END,
+          dur);
+  RETURN NULL;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS jobs_history ON jobs;
+CREATE TRIGGER jobs_history AFTER INSERT OR UPDATE OF status ON jobs
+  FOR EACH ROW EXECUTE FUNCTION qforge_job_event();
 """
+
+# Every value job_events.kind can take (the dashboard colours each one).
+EVENT_KINDS = ("enqueued", "started", "succeeded", "failed", "dead", "unblocked",
+               "retried", "cancelled", "status_changed")
 
 # Job statuses that mean "a previous run of this schedule hasn't finished yet".
 ACTIVE_STATUSES = ("pending", "running", "failed", "blocked")
@@ -537,14 +605,27 @@ class Store:
         with self.pool.connection() as conn:
             return conn.execute("SELECT * FROM jobs WHERE id=%s", (job_id,)).fetchone()
 
-    def list_jobs(self, limit: int = 100, status: Optional[str] = None) -> list[dict]:
+    def job_events(self, job_id: int, limit: int = 500) -> list[dict]:
+        """A job's history, oldest first: every status change with the attempt
+        number, the worker, the error and retry time of failed attempts, and how
+        long each run took. Capped at `limit` rows (the newest are kept)."""
         with self.pool.connection() as conn:
-            if status:
-                return conn.execute(
-                    "SELECT * FROM jobs WHERE status=%s ORDER BY id DESC LIMIT %s",
-                    (status, limit)).fetchall()
             return conn.execute(
-                "SELECT * FROM jobs ORDER BY id DESC LIMIT %s", (limit,)).fetchall()
+                """SELECT * FROM (
+                     SELECT * FROM job_events WHERE job_id=%s ORDER BY id DESC LIMIT %s
+                   ) e ORDER BY id""", (job_id, limit)).fetchall()
+
+    def list_jobs(self, limit: int = 100, status: Optional[str] = None, *,
+                  task: Optional[str] = None, queue: Optional[str] = None) -> list[dict]:
+        """Newest first, optionally filtered by exact status, task and queue."""
+        where, args = [], []
+        for col, val in (("status", status), ("task", task), ("queue", queue)):
+            if val:
+                where.append(f"{col}=%s")
+                args.append(val)
+        sql = "SELECT * FROM jobs" + (" WHERE " + " AND ".join(where) if where else "")
+        with self.pool.connection() as conn:
+            return conn.execute(sql + " ORDER BY id DESC LIMIT %s", (*args, limit)).fetchall()
 
     def stats(self) -> dict:
         with self.pool.connection() as conn:
