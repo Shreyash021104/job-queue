@@ -10,6 +10,13 @@ class Config:
     database_url: str = os.getenv("DATABASE_URL", "postgres://localhost:5432/jobqueue")
     api_host: str = os.getenv("API_HOST", "127.0.0.1")
     api_port: int = int(os.getenv("API_PORT", "8090"))
+    # API auth (see app/auth.py). Comma-separated lists so tokens can be rotated.
+    # Admin tokens can do everything; read tokens can only view (GET + read-only dashboard).
+    api_token: str = os.getenv("API_TOKEN", "")
+    api_read_token: str = os.getenv("API_READ_TOKEN", "")
+    # Allow open mode (no tokens) on a non-loopback API_HOST, e.g. inside a container
+    # whose port is published on 127.0.0.1 only. Off by default.
+    allow_no_auth: bool = os.getenv("ALLOW_NO_AUTH", "0").lower() in ("1", "true", "yes")
 
     # Worker
     worker_concurrency: int = int(os.getenv("WORKER_CONCURRENCY", "4"))

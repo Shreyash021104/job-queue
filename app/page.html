@@ -49,11 +49,32 @@
   form.add button { color:var(--green); cursor:pointer; }
   .paused { opacity:.55; }
   #toast { position:fixed; right:18px; bottom:18px; background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:10px 14px; display:none; }
+  header .grow { flex:1; }
+  .role { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; padding:3px 8px; border-radius:6px; border:1px solid var(--border); }
+  .role.admin { color:var(--green); } .role.read { color:var(--blue); } .role.open { color:var(--amber); }
+  body.ro .write { display:none !important; }
+  #login { position:fixed; inset:0; background:rgba(11,14,20,.94); display:none; align-items:center; justify-content:center; z-index:10; padding:16px; }
+  #login form { background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:22px; width:100%; max-width:420px; }
+  #login h2 { margin:0 0 6px; font-size:16px; }
+  #login input { width:100%; margin:12px 0 10px; background:#0b0e14; color:var(--fg); border:1px solid var(--border); border-radius:6px; font:13px ui-monospace,monospace; padding:8px 10px; }
+  #login button { color:var(--green); cursor:pointer; padding:6px 14px; }
+  #login .err { min-height:16px; }
   @media (max-width:800px){ .cards{grid-template-columns:repeat(3,1fr);} .wrap{padding:16px;} }
 </style>
 </head>
 <body>
-<header><span class="dot"></span><h1>QForge</h1><span class="muted">distributed job queue &amp; workflow engine</span></header>
+<header><span class="dot"></span><h1>QForge</h1><span class="muted grow">distributed job queue &amp; workflow engine</span>
+  <span id="role" class="role" hidden></span>
+  <button id="signout" type="button" hidden title="Forget the token stored in this browser tab">Sign out</button></header>
+<div id="login" role="dialog" aria-modal="true" aria-labelledby="login-title">
+  <form id="login-form">
+    <h2 id="login-title">Sign in to QForge</h2>
+    <div class="muted">Paste an API token. An admin token (<code>API_TOKEN</code>) can change things; a read-only token (<code>API_READ_TOKEN</code>) can only look. The token is kept in this tab only and is cleared when you close it.</div>
+    <input id="login-token" type="password" autocomplete="off" required aria-label="API token" placeholder="API token" />
+    <div class="err" id="login-err" role="alert"></div>
+    <button type="submit">Sign in</button>
+  </form>
+</div>
 <div class="wrap">
   <div class="cards">
     <div class="card"><div class="k">Queue depth</div><div class="v" id="c-depth">–</div></div>
@@ -66,7 +87,7 @@
 
   <div class="panel" id="schedules">
     <h2><span>Schedules</span> <span class="muted grow" style="text-transform:none; font-weight:400;">· recurring cron jobs · times in UTC</span></h2>
-    <form class="add" id="add-schedule" aria-label="Add or update a schedule">
+    <form class="add write" id="add-schedule" aria-label="Add or update a schedule">
       <input name="name" placeholder="name" required maxlength="200" aria-label="Schedule name" />
       <input name="cron" placeholder="*/5 * * * *" required maxlength="200" aria-label="Cron expression" />
       <input name="task" placeholder="task" required maxlength="200" aria-label="Task name" />
@@ -104,10 +125,40 @@
 <script>
 const $ = (id) => document.getElementById(id);
 // Escapes quotes too: values also land inside HTML attributes (data-name, title).
+// ── Auth: the token lives in sessionStorage (this tab only) and is sent as a
+// Bearer header. No cookies, so there is nothing for another site to ride on (CSRF).
+const TOKEN_KEY = "qforge.token";
+function getToken(){ try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; } }
+function setToken(t){ try { t ? sessionStorage.setItem(TOKEN_KEY, t) : sessionStorage.removeItem(TOKEN_KEY); } catch {} }
+let signedIn = false;
+async function api(url, opts = {}) {
+  const t = getToken(), headers = Object.assign({}, opts.headers || {});
+  if (t) headers["Authorization"] = "Bearer " + t;
+  const r = await fetch(url, Object.assign({}, opts, { headers }));
+  if (r.status === 401) { showLogin(getToken() ? "That token was not accepted." : ""); throw new Error("unauthorized"); }
+  return r;
+}
+function showLogin(msg) {
+  signedIn = false; setToken("");
+  $("login-err").textContent = msg || ""; $("login").style.display = "flex"; $("login-token").focus();
+}
+async function whoami() {
+  const r = await api("/api/whoami"), me = await r.json();
+  signedIn = true; $("login").style.display = "none";
+  const ro = me.role !== "admin";
+  document.body.classList.toggle("ro", ro);
+  const badge = $("role"); badge.hidden = false;
+  badge.className = "role " + (!me.auth_enabled ? "open" : ro ? "read" : "admin");
+  badge.textContent = !me.auth_enabled ? "open mode" : ro ? "read-only" : "admin";
+  badge.title = !me.auth_enabled ? "No API_TOKEN is set: anyone who can reach this port is admin."
+              : ro ? "Read-only token: you can view everything but not change it." : "Admin token";
+  $("signout").hidden = !me.auth_enabled;
+  return me;
+}
 function esc(s){ return (s==null?"":String(s)).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
 async function refresh() {
-  const s = await (await fetch("/api/stats")).json();
+  const s = await (await api("/api/stats")).json();
   const by = s.by_status || {};
   $("c-depth").textContent = s.queue_depth ?? 0;
   $("c-running").textContent = by.running || 0;
@@ -117,7 +168,7 @@ async function refresh() {
   $("c-dead").textContent = by.dead || 0;
 
   const f = $("f-status").value;
-  const jobs = await (await fetch("/api/jobs?limit=100" + (f ? "&status=" + encodeURIComponent(f) : ""))).json();
+  const jobs = await (await api("/api/jobs?limit=100" + (f ? "&status=" + encodeURIComponent(f) : ""))).json();
   $("rows").innerHTML = jobs.map(j => `<tr>
     <td class="mono">${j.id}</td>
     <td class="mono">${esc(j.task)}${j.schedule_name ? ` <span class="tag" title="enqueued by schedule ${esc(j.schedule_name)}">⏱ ${esc(j.schedule_name)}</span>` : ""}</td>
@@ -129,7 +180,7 @@ async function refresh() {
     <td class="mono muted">${j.step_name ? esc(j.step_name) : "—"}</td>
     <td class="err">${esc(j.last_error||"")}</td>
     <td>${(j.status === "dead" || j.status === "cancelled") && !j.workflow_id
-        ? `<button class="retry" data-id="${j.id}" title="Requeue with a fresh retry budget">Retry</button>` : ""}</td>
+        ? `<button class="retry write" data-id="${j.id}" title="Requeue with a fresh retry budget">Retry</button>` : ""}</td>
   </tr>`).join("") || `<tr><td colspan="10" class="muted" style="text-align:center;padding:20px">${f ? "No " + esc(f) + " jobs." : "No jobs yet — enqueue some via the API."}</td></tr>`;
 }
 
@@ -142,7 +193,7 @@ function ago(iso) {
 function utc(iso) { return iso ? new Date(iso).toISOString().slice(0, 16).replace("T", " ") + " UTC" : ""; }
 
 async function refreshSchedules() {
-  const list = await (await fetch("/api/schedules")).json();
+  const list = await (await api("/api/schedules")).json();
   $("sched-rows").innerHTML = list.map(s => `<tr class="${s.enabled ? "" : "paused"}">
     <td class="mono">${esc(s.name)}${s.source === "code" ? ' <span class="tag" title="declared in code with @task(cron=...)">code</span>' : ""}</td>
     <td class="mono" style="white-space:nowrap">${esc(s.cron)}</td>
@@ -151,9 +202,9 @@ async function refreshSchedules() {
     <td>${s.last_job_id ? `<span title="${utc(s.last_run_at)}">${ago(s.last_run_at)}</span> <span class="mono muted">#${s.last_job_id}</span> <span class="badge s-${esc(s.last_job_status)}">${esc(s.last_job_status || "gone")}</span>` : '<span class="muted">never</span>'}</td>
     <td class="mono" title="${esc(s.last_skip_reason || "")}">${s.skipped_runs || 0}</td>
     <td style="white-space:nowrap">
-      <button class="act" data-act="run" data-name="${esc(s.name)}" title="Enqueue one run now; the timetable is unchanged">Run now</button>
-      <button class="act" data-act="${s.enabled ? "pause" : "resume"}" data-name="${esc(s.name)}">${s.enabled ? "Pause" : "Resume"}</button>
-      <button class="act danger" data-act="delete" data-name="${esc(s.name)}">Delete</button>
+      <button class="act write" data-act="run" data-name="${esc(s.name)}" title="Enqueue one run now; the timetable is unchanged">Run now</button>
+      <button class="act write" data-act="${s.enabled ? "pause" : "resume"}" data-name="${esc(s.name)}">${s.enabled ? "Pause" : "Resume"}</button>
+      <button class="act danger write" data-act="delete" data-name="${esc(s.name)}">Delete</button>
     </td>
   </tr>`).join("") || `<tr><td colspan="7" class="muted" style="text-align:center;padding:16px">No schedules yet. Add one above, or declare one in code with <code>@task("name", cron="0 3 * * *")</code>.</td></tr>`;
 }
@@ -166,7 +217,7 @@ function toast(msg) {
 $("rows").addEventListener("click", async (e) => {
   const b = e.target.closest("button.retry"); if (!b) return;
   b.disabled = true;
-  const r = await fetch(`/jobs/${b.dataset.id}/retry`, { method: "POST" });
+  const r = await api(`/jobs/${b.dataset.id}/retry`, { method: "POST" });
   const body = await r.json().catch(() => ({}));
   toast(r.ok ? `Job ${b.dataset.id} requeued` : `Retry failed: ${body.detail || r.status}`);
   refresh();
@@ -176,9 +227,9 @@ $("sched-rows").addEventListener("click", async (e) => {
   const name = b.dataset.name, act = b.dataset.act, url = "/schedules/" + encodeURIComponent(name);
   if (act === "delete" && !confirm(`Delete schedule "${name}"? Jobs it already enqueued are kept.`)) return;
   b.disabled = true;
-  const r = act === "run" ? await fetch(url + "/run", { method: "POST" })
-          : act === "delete" ? await fetch(url, { method: "DELETE" })
-          : await fetch(url, { method: "PATCH", headers: { "content-type": "application/json" },
+  const r = act === "run" ? await api(url + "/run", { method: "POST" })
+          : act === "delete" ? await api(url, { method: "DELETE" })
+          : await api(url, { method: "PATCH", headers: { "content-type": "application/json" },
                                body: JSON.stringify({ enabled: act === "resume" }) });
   const body = r.status === 204 ? {} : await r.json().catch(() => ({}));
   toast(!r.ok ? `Failed: ${body.detail || r.status}`
@@ -191,7 +242,7 @@ $("add-schedule").addEventListener("submit", async (e) => {
   let payload = {};
   try { payload = f.get("payload") ? JSON.parse(f.get("payload")) : {}; }
   catch { toast("Payload must be valid JSON"); return; }
-  const r = await fetch("/schedules", { method: "POST", headers: { "content-type": "application/json" },
+  const r = await api("/schedules", { method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: f.get("name"), cron: f.get("cron"), task: f.get("task"),
                            queue: f.get("queue") || "default", payload }) });
   const body = await r.json().catch(() => ({}));
@@ -199,10 +250,17 @@ $("add-schedule").addEventListener("submit", async (e) => {
   else toast(`Not saved: ${typeof body.detail === "string" ? body.detail : (body.detail || [])[0]?.msg || r.status}`);
   refreshSchedules();
 });
-$("f-status").addEventListener("change", refresh);
-refresh(); refreshSchedules();
-setInterval(refresh, 1000);
-setInterval(refreshSchedules, 2000);
+$("f-status").addEventListener("change", () => refresh().catch(() => {}));
+$("login-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  setToken($("login-token").value.trim()); $("login-token").value = "";
+  try { await start(); } catch {}
+});
+$("signout").addEventListener("click", () => showLogin("Signed out."));
+async function start() { await whoami(); await refresh(); await refreshSchedules(); }
+start().catch(() => {});
+setInterval(() => { if (signedIn) refresh().catch(() => {}); }, 1000);
+setInterval(() => { if (signedIn) refreshSchedules().catch(() => {}); }, 2000);
 </script>
 </body>
 </html>

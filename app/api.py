@@ -1,22 +1,80 @@
 """HTTP API + dashboard. Enqueue jobs, submit DAG workflows, and inspect queue
-state. The dashboard polls the /api/* endpoints."""
+state. The dashboard polls the /api/* endpoints.
+
+Every endpoint except `/` (the static dashboard shell) and `/healthz` needs a
+token when auth is on: `require_read` for GET endpoints, `require_admin` for
+anything that changes state. See app/auth.py."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from typing import Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Path as PathParam, Query
+from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
+from .auth import Auth, Role
 from .config import cfg
 from .db import Store
 
+log = logging.getLogger("qforge.api")
+
 PAGE = (Path(__file__).parent / "page.html").read_text()
 _store: Store | None = None
+
+# Swap in tests with monkeypatch.setattr(api, "AUTH", Auth(...)).
+AUTH = Auth.from_strings(cfg.api_token, cfg.api_read_token)
+
+# The dashboard keeps its token in sessionStorage, so we lock the page down with
+# a strict Content-Security-Policy: only this page's own inline script (pinned by
+# hash) may run, and it may only talk to this origin.
+_script = re.search(r"<script>(.*?)</script>", PAGE, re.S).group(1)
+_script_hash = base64.b64encode(hashlib.sha256(_script.encode()).digest()).decode()
+PAGE_HEADERS = {
+    "Content-Security-Policy": (
+        f"default-src 'none'; script-src 'sha256-{_script_hash}'; "
+        "style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; "
+        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+_bearer = HTTPBearer(auto_error=False, description="An API_TOKEN (admin) or API_READ_TOKEN (read-only).")
+
+
+def _role(creds: Optional[HTTPAuthorizationCredentials]) -> Role:
+    role = AUTH.role_for(creds.credentials if creds else None)
+    if role is None:
+        # 401 = we don't know who you are. Tell the client which scheme to use.
+        raise HTTPException(401, "missing or invalid API token",
+                            headers={"WWW-Authenticate": "Bearer"})
+    return role
+
+
+def require_read(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> Role:
+    """Any valid token (admin or read-only)."""
+    return _role(creds)
+
+
+def require_admin(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)) -> Role:
+    """Only an admin token. A read-only token gets 403: we know who you are, but no."""
+    role = _role(creds)
+    if role != "admin":
+        raise HTTPException(403, "this token is read-only")
+    return role
+
+
+Read = Depends(require_read)
+Admin = Depends(require_admin)
 
 
 @asynccontextmanager
@@ -24,6 +82,8 @@ async def lifespan(app: FastAPI):
     global _store
     _store = Store(cfg.database_url)
     _store.migrate()
+    if not AUTH.enabled:
+        log.warning("API auth is OFF (no API_TOKEN). Anyone who can reach this port is admin.")
     yield
     _store.close()
 
@@ -78,18 +138,37 @@ ScheduleName = PathParam(min_length=1, max_length=200)
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    return PAGE
+    # The shell holds no data; it asks for a token and then calls the API with it.
+    return HTMLResponse(PAGE, headers=PAGE_HEADERS)
+
+
+@app.get("/healthz")
+def healthz():
+    """Unauthenticated liveness + database check for load balancers and compose."""
+    try:
+        with _store.pool.connection(timeout=5) as conn:
+            conn.execute("SELECT 1")
+    except Exception:
+        return JSONResponse({"ok": False, "db": "unreachable"}, status_code=503)
+    return {"ok": True}
+
+
+@app.get("/api/whoami")
+async def whoami(role: Role = Read):
+    """Which role the presented token has. The dashboard uses it to hide buttons
+    a read-only token can't use (the server enforces it regardless)."""
+    return {"role": role, "auth_enabled": AUTH.enabled}
 
 
 @app.post("/jobs")
-async def enqueue(body: EnqueueBody):
+async def enqueue(body: EnqueueBody, _: Role = Admin):
     job = _store.enqueue(body.task, body.payload, queue=body.queue, priority=body.priority,
                          max_retries=body.max_retries, delay_seconds=body.delay_seconds)
     return JSONResponse(jsonable_encoder(job), status_code=201)
 
 
 @app.get("/jobs/{job_id}")
-async def get_job(job_id: int):
+async def get_job(job_id: int, _: Role = Read):
     job = _store.get_job(job_id)
     if not job:
         raise HTTPException(404, "job not found")
@@ -97,7 +176,7 @@ async def get_job(job_id: int):
 
 
 @app.post("/jobs/{job_id}/retry")
-async def retry_job(job_id: int):
+async def retry_job(job_id: int, _: Role = Admin):
     """Send a dead-lettered (or cancelled) stand-alone job back to the queue with
     a fresh retry budget, e.g. after fixing the bug or outage that killed it."""
     job = _store.retry(job_id)
@@ -114,7 +193,7 @@ async def retry_job(job_id: int):
 
 
 @app.post("/workflows")
-async def submit_workflow(body: WorkflowBody):
+async def submit_workflow(body: WorkflowBody, _: Role = Admin):
     try:
         wf = _store.submit_workflow(body.name, [s.model_dump() for s in body.steps])
     except ValueError as e:
@@ -123,7 +202,7 @@ async def submit_workflow(body: WorkflowBody):
 
 
 @app.get("/workflows/{workflow_id}")
-async def get_workflow(workflow_id: str):
+async def get_workflow(workflow_id: str, _: Role = Read):
     wf = _store.get_workflow(workflow_id)
     if not wf:
         raise HTTPException(404, "workflow not found")
@@ -131,23 +210,24 @@ async def get_workflow(workflow_id: str):
 
 
 @app.get("/api/stats")
-async def stats():
+async def stats(_: Role = Read):
     return _store.stats()
 
 
 @app.get("/api/jobs")
-async def list_jobs(limit: int = Query(100, ge=1, le=1000), status: Optional[JobStatus] = None):
+async def list_jobs(limit: int = Query(100, ge=1, le=1000), status: Optional[JobStatus] = None,
+                    _: Role = Read):
     return jsonable_encoder(_store.list_jobs(limit, status))
 
 
 # ── Recurring (cron) schedules ────────────────────────────────────────────
 @app.get("/api/schedules")
-async def list_schedules():
+async def list_schedules(_: Role = Read):
     return jsonable_encoder(_store.list_schedules())
 
 
 @app.post("/schedules")
-async def upsert_schedule(body: ScheduleBody):
+async def upsert_schedule(body: ScheduleBody, _: Role = Admin):
     """Create a schedule, or replace the one with the same name. Cron is UTC."""
     existed = _store.get_schedule(body.name) is not None
     try:
@@ -161,7 +241,7 @@ async def upsert_schedule(body: ScheduleBody):
 
 
 @app.get("/schedules/{name}")
-async def get_schedule(name: str = ScheduleName):
+async def get_schedule(name: str = ScheduleName, _: Role = Read):
     s = _store.get_schedule(name)
     if not s:
         raise HTTPException(404, "schedule not found")
@@ -169,7 +249,8 @@ async def get_schedule(name: str = ScheduleName):
 
 
 @app.patch("/schedules/{name}")
-async def pause_or_resume_schedule(body: ScheduleState, name: str = ScheduleName):
+async def pause_or_resume_schedule(body: ScheduleState, name: str = ScheduleName,
+                                   _: Role = Admin):
     s = _store.set_schedule_enabled(name, body.enabled)
     if not s:
         raise HTTPException(404, "schedule not found")
@@ -177,7 +258,7 @@ async def pause_or_resume_schedule(body: ScheduleState, name: str = ScheduleName
 
 
 @app.post("/schedules/{name}/run")
-async def run_schedule_now(name: str = ScheduleName):
+async def run_schedule_now(name: str = ScheduleName, _: Role = Admin):
     """Enqueue one run right now without changing the timetable."""
     job = _store.run_schedule_now(name)
     if not job:
@@ -186,6 +267,6 @@ async def run_schedule_now(name: str = ScheduleName):
 
 
 @app.delete("/schedules/{name}", status_code=204)
-async def delete_schedule(name: str = ScheduleName):
+async def delete_schedule(name: str = ScheduleName, _: Role = Admin):
     if not _store.delete_schedule(name):
         raise HTTPException(404, "schedule not found")
