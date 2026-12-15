@@ -34,17 +34,17 @@ off, so the NOTIFY trigger has no measurable throughput cost. Pickup latency for
 workers: p50 1.9 ms with NOTIFY vs 269 ms polling (`scripts/bench_latency.py`).
 The cron scheduler adds one query per second from the monitor. No paid APIs.
 
-## Executive status (updated 2026-12-14 16:10 IST)
+## Executive status (updated 2026-12-15 08:10 IST)
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | Cron schedules close the biggest gap vs Procrastinate and PgQueuer | Name decision pending (trademark) |
-| CPO | Schedules editable from the dashboard, with Run now and Pause | No job detail page yet (payload, result, history) |
-| CTO | Duplicate-safe scheduler and NOTIFY wakeups. 80 tests. | Cron is UTC only; no per-schedule time zone |
-| CISO | certifi vuln fixed, pip-audit in CI, attribute escaping fixed | API has no authentication |
-| COO | CHANGELOG, issue/PR templates, schedules in compose-smoke | No tagged release or publish workflow |
-| CMO | README covers schedules with a real screenshot | No LAUNCH.md or good first issues |
-| CFO | NOTIFY measured: p50 pickup 1.9 ms, no throughput cost | None material |
-| GC | No new dependency (own cron parser). MIT, permissive deps | "QFORGE" pending US trademark application 99717065 [5] |
+| CEO | QForge can now be deployed beyond localhost with admin and read-only tokens | Name decision pending (trademark) |
+| CPO | Dashboard has sign-in and a read-only mode for on-call | No job detail page yet (payload, result, history) |
+| CTO | 95 tests; a test fails if any route lacks a role check | No metrics endpoint; cron UTC only |
+| CISO | Token auth, constant-time compare, safe-by-default startup, CSP on dashboard | No per-user identity or audit log; no rate limit on failed tokens |
+| COO | compose-smoke now also proves 401/403/201 and the refusal to start | No tagged release or publish workflow |
+| CMO | LAUNCH.md drafted; README has a real read-only screenshot | r/PostgreSQL rules unverified; no good first issues |
+| CFO | Auth adds no service and no cost | `jobs` table grows forever (no retention) |
+| GC | No new dependency. MIT, permissive deps | "QFORGE" pending US trademark application 99717065 [5] |
 
 ## Roadmap (prioritized)
 1. [x] Bring your own task modules, plus queue selection for workers [CEO] (2026-12-10)
@@ -54,16 +54,17 @@ The cron scheduler adds one query per second from the monitor. No paid APIs.
 5. [x] LISTEN/NOTIFY wakeups with a polling fallback [CTO/CFO] (2026-12-14)
 6. [x] Recurring (cron) jobs, duplicate-safe with several schedulers, dashboard panel [CPO] (2026-12-14)
 7. [ ] Pip-installable package with a `qforge`-style CLI (after the naming decision) [COO]
-8. [ ] API auth (token) and a read-only dashboard mode [CISO]
+8. [x] API auth (admin and read-only tokens) and a read-only dashboard mode [CISO] (2026-12-15)
 9. [ ] Job detail page: payload, result, attempt history; workflow DAG view [CPO]
 10. [ ] Prometheus metrics endpoint (queue depth, claim latency, dead-letter rate) [CTO]
 11. [ ] Retention: archive or delete finished jobs after N days [CTO]
 12. [ ] Async (`async def`) task support [CTO]
 13. [ ] Semver release, CHANGELOG, container publish workflow [COO]
-14. [ ] LAUNCH.md and good first issues [CMO]
+14. [ ] LAUNCH.md (drafted 2026-12-15) and good first issues [CMO]
 15. [ ] Per-schedule time zones (cron is UTC today) [CPO]
+16. [ ] Per-user tokens with names, last-used time and an audit log of dashboard actions [CISO]
 
-## Launch readiness checklist (5 of 13 done)
+## Launch readiness checklist (6 of 13 done)
 - [x] LICENSE present (MIT) [GC]
 - [x] Repo public [CEO]
 - [x] CI green on every PR [CTO/COO]
@@ -76,7 +77,7 @@ The cron scheduler adds one query per second from the monitor. No paid APIs.
 - [ ] Package or container publishing workflow, with steps for Shreyash [COO]
 - [ ] Cost and business model section with measured numbers. Measured above; needs a cost-per-month example [CFO]
 - [ ] Repo description, homepage and topics via the REST API. Description and topics set; no homepage [CMO]
-- [ ] LAUNCH.md drafted per the social post rules [CMO]
+- [x] LAUNCH.md drafted per the social post rules (2026-12-15; drafts only, Shreyash posts) [CMO]
 
 ## Open decisions for Shreyash
 1. **Name.** "QFORGE" is a pending US trademark application (serial 99717065, filed
@@ -84,8 +85,9 @@ The cron scheduler adds one query per second from the monitor. No paid APIs.
    software) [5]. Keep QForge or rename? Until you decide, no `qforge` package
    name will be published.
 2. **Required checks.** Consider adding `compose-smoke` and `pip-audit` to the required status checks.
-4. **Dependabot PRs #2 to #10** are open. fastapi 0.140 to 0.165 and websockets 16 to 17 are big jumps; they are not ours to merge.
 3. **Publishing.** PyPI and/or GHCR. This needs your accounts and secrets.
+4. **Dependabot PRs #2 to #10** are open. fastapi 0.140 to 0.167 and websockets 16 to 17 are big jumps; they are not ours to merge.
+5. **Launch posts.** LAUNCH.md has drafts. Rewrite and post them yourself, after the name decision.
 
 ## Sources
 1. Procrastinate docs: https://procrastinate.readthedocs.io/
@@ -101,10 +103,17 @@ The cron scheduler adds one query per second from the monitor. No paid APIs.
 11. Oban periodic jobs (leader node inserts cron jobs): https://oban.hexdocs.pm/periodic_jobs.html
 12. Graphile Worker cron (backfill is opt-in): https://worker.graphile.org/docs/cron
 13. PgBouncer features (LISTEN "Never" in transaction pooling): https://pgbouncer.org/features
+14. Flower authentication (basic auth, OAuth): https://flower.readthedocs.io/en/1.0/auth.html
+15. JobRunr dashboard basic auth and read-only rules: https://www.jobrunr.io/en/guides/authentication/basic-authentication
+16. OWASP REST Security Cheat Sheet: https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html
+17. Show HN guidelines: https://news.ycombinator.com/showhn.html
+18. r/Python flair wiki (mirror): https://axebps-redlib.hf.space/r/Python/wiki/flair
 
 Not verified: whether Procrastinate or River ship a built-in dashboard or DAG workflows
 (not found in the pages read), and River's periodic-job support (its docs were not read).
 PgQueuer's scheduling page does not describe missed-run catch-up.
+Not verified (2026-12-15): whether pg-boss's or PgQueuer's dashboards have built-in auth
+(pages not read), and r/PostgreSQL's self-promotion rule.
 
 ## Decision Log
 - **2026-12-09 (recorded 2026-12-10)**: Shreyash approved running this repo without
@@ -118,3 +127,7 @@ PgQueuer's scheduling page does not describe missed-run catch-up.
   with LISTEN/NOTIFY wakeups (CFO, p50 pickup 269 ms to 1.9 ms), a certifi vuln fix,
   pip-audit in CI, attribute escaping fix, CHANGELOG and templates. API auth is next.
   Minutes: [meetings/2026-12-14-1610.md](meetings/2026-12-14-1610.md)
+- **2026-12-15 08:10 IST**: Third meeting. Shipped API tokens with admin and read-only
+  roles, a dashboard sign-in and read-only mode, safe-by-default startup and a dashboard CSP
+  (CISO), bundled with a route-coverage test, a compose-smoke auth step and LAUNCH.md drafts.
+  CPO's job detail page and CTO's metrics are next. Minutes: [meetings/2026-12-15-0810.md](meetings/2026-12-15-0810.md)
