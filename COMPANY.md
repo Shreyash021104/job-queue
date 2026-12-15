@@ -33,17 +33,22 @@ one 4-thread pool drains them): 917 jobs/s with LISTEN/NOTIFY on, 897 jobs/s wit
 off, so the NOTIFY trigger has no measurable throughput cost. Pickup latency for idle
 workers: p50 1.9 ms with NOTIFY vs 269 ms polling (`scripts/bench_latency.py`).
 The cron scheduler adds one query per second from the monitor. No paid APIs.
+Measured on 2026-12-16 (`scripts/bench_throughput.py`, 2,000 jobs, 4 threads, 3 rounds,
+same sandbox): job history costs about 15% throughput (676 jobs/s on vs 796 off) and about
+500 bytes of disk per successful job (3 events plus index). Example: 100,000 jobs a day
+adds roughly 50 MB a day of history until retention exists. `qforge.history = 'off'`
+removes the cost.
 
-## Executive status (updated 2026-12-15 08:10 IST)
+## Executive status (updated 2026-12-16 00:10 IST)
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | QForge can now be deployed beyond localhost with admin and read-only tokens | Name decision pending (trademark) |
-| CPO | Dashboard has sign-in and a read-only mode for on-call | No job detail page yet (payload, result, history) |
-| CTO | 95 tests; a test fails if any route lacks a role check | No metrics endpoint; cron UTC only |
-| CISO | Token auth, constant-time compare, safe-by-default startup, CSP on dashboard | No per-user identity or audit log; no rate limit on failed tokens |
-| COO | compose-smoke now also proves 401/403/201 and the refusal to start | No tagged release or publish workflow |
-| CMO | LAUNCH.md drafted; README has a real read-only screenshot | r/PostgreSQL rules unverified; no good first issues |
-| CFO | Auth adds no service and no cost | `jobs` table grows forever (no retention) |
+| CEO | Every job can now be debugged from the dashboard, including crash recovery | Name decision pending (trademark) |
+| CPO | Job detail page with per-attempt history, workflow view and deep links | No search by payload; no cancel button for pending jobs |
+| CTO | 107 tests; history is a DB trigger so no code path can skip it | No metrics endpoint; cron UTC only |
+| CISO | Stored error text documented in SECURITY.md; history deleted with its job | No rate limit on failed tokens; no audit log |
+| COO | compose-smoke now checks a real job's history | No tagged release or publish workflow |
+| CMO | Real crash-recovery screenshot in README; CODE_OF_CONDUCT.md added | Nothing posted yet (name first) |
+| CFO | History measured: about 15% throughput, about 500 B per job, off switch | `jobs` and `job_events` grow forever (no retention) |
 | GC | No new dependency. MIT, permissive deps | "QFORGE" pending US trademark application 99717065 [5] |
 
 ## Roadmap (prioritized)
@@ -55,24 +60,25 @@ The cron scheduler adds one query per second from the monitor. No paid APIs.
 6. [x] Recurring (cron) jobs, duplicate-safe with several schedulers, dashboard panel [CPO] (2026-12-14)
 7. [ ] Pip-installable package with a `qforge`-style CLI (after the naming decision) [COO]
 8. [x] API auth (admin and read-only tokens) and a read-only dashboard mode [CISO] (2026-12-15)
-9. [ ] Job detail page: payload, result, attempt history; workflow DAG view [CPO]
+9. [x] Job detail page: payload, result, attempt history; workflow DAG view [CPO] (2026-12-16)
 10. [ ] Prometheus metrics endpoint (queue depth, claim latency, dead-letter rate) [CTO]
-11. [ ] Retention: archive or delete finished jobs after N days [CTO]
+11. [ ] Retention: delete finished jobs (and their history) after N days. Next up [CFO/CTO]
 12. [ ] Async (`async def`) task support [CTO]
 13. [ ] Semver release, CHANGELOG, container publish workflow [COO]
-14. [ ] LAUNCH.md (drafted 2026-12-15) and good first issues [CMO]
+14. [x] LAUNCH.md (drafted 2026-12-15) and good first issues (opened 2026-12-16) [CMO]
 15. [ ] Per-schedule time zones (cron is UTC today) [CPO]
 16. [ ] Per-user tokens with names, last-used time and an audit log of dashboard actions [CISO]
+17. [ ] Cancel a pending or blocked job from the dashboard [CPO]
 
-## Launch readiness checklist (6 of 13 done)
+## Launch readiness checklist (7 of 13 done)
 - [x] LICENSE present (MIT) [GC]
 - [x] Repo public [CEO]
 - [x] CI green on every PR [CTO/COO]
 - [x] One-command quick start with a free no-key path (`docker compose up`, CI-verified) [CPO/COO]
-- [ ] README as landing page: pitch, real demo, usage, sourced comparison. Mostly done; needs the measured-benchmark line and a terminal recording of BYO tasks [CPO/CMO]
+- [ ] README as landing page: pitch, real demo, usage, sourced comparison. Mostly done (real crash-recovery screenshot added 2026-12-16); needs a terminal recording of BYO tasks [CPO/CMO]
 - [x] SECURITY.md, Dependabot, least-privilege CI, no secrets, known vulns fixed. `pip-audit` runs in CI; certifi PYSEC-2026-4320 fixed 2026-12-14 [CISO]
 - [ ] Branch protection on main requiring CI status checks only. `test` is required; `compose-smoke` should be added by Shreyash [CISO/COO]
-- [ ] CONTRIBUTING.md (present), CODE_OF_CONDUCT.md, issue/PR templates (done 2026-12-14), 3-5 good first issues [COO/CMO]
+- [x] CONTRIBUTING.md, CODE_OF_CONDUCT.md (2026-12-16), issue/PR templates (2026-12-14), 3 good first issues opened 2026-12-16 [COO/CMO]
 - [ ] Semver tagged release with CHANGELOG.md. CHANGELOG.md exists; no tag yet [COO]
 - [ ] Package or container publishing workflow, with steps for Shreyash [COO]
 - [ ] Cost and business model section with measured numbers. Measured above; needs a cost-per-month example [CFO]
@@ -108,6 +114,8 @@ The cron scheduler adds one query per second from the monitor. No paid APIs.
 16. OWASP REST Security Cheat Sheet: https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html
 17. Show HN guidelines: https://news.ycombinator.com/showhn.html
 18. r/Python flair wiki (mirror): https://axebps-redlib.hf.space/r/Python/wiki/flair
+19. Procrastinate, statistics on job executions (`procrastinate_events`): https://procrastinate.readthedocs.io/en/main/howto/advanced/events.html
+20. Oban error handling (errors stored per attempt with `at`, `attempt`, `error`): https://oban.hexdocs.pm/error_handling.html
 
 Not verified: whether Procrastinate or River ship a built-in dashboard or DAG workflows
 (not found in the pages read), and River's periodic-job support (its docs were not read).
@@ -131,3 +139,8 @@ Not verified (2026-12-15): whether pg-boss's or PgQueuer's dashboards have built
   roles, a dashboard sign-in and read-only mode, safe-by-default startup and a dashboard CSP
   (CISO), bundled with a route-coverage test, a compose-smoke auth step and LAUNCH.md drafts.
   CPO's job detail page and CTO's metrics are next. Minutes: [meetings/2026-12-15-0810.md](meetings/2026-12-15-0810.md)
+- **2026-12-16 00:10 IST**: Fourth meeting. Shipped job history (`job_events`, written by a
+  trigger on every status change) and a job detail page with per-attempt errors, workers,
+  durations, a workflow view and deep links (CPO), bundled with a workflow-id 500 fix, a
+  measured cost and off switch (CFO), CODE_OF_CONDUCT.md and good first issues. Retention
+  is next. Minutes: [meetings/2026-12-16-0010.md](meetings/2026-12-16-0010.md)
