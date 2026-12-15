@@ -27,6 +27,10 @@ should get an acknowledgement within 7 days.
   token is "admin".
 - **Job payloads are stored as plain JSON in Postgres.** Do not put secrets in
   payloads; pass a reference (an id) and look the secret up inside the task.
+- **Error messages are kept.** Each failed attempt's error text is stored in
+  `job_events` and shown to anyone with a read-only token, so avoid raising
+  exceptions whose message contains secrets or personal data. Deleting a job
+  deletes its history.
 - **Task modules are imported code.** `--tasks` / `TASK_MODULES` runs whatever
   module you name, with the worker's privileges. Only point it at your own code.
 - The Postgres password in `docker-compose.yml` is for local demos only.

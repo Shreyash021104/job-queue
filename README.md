@@ -143,6 +143,40 @@ idle workers, local Postgres 16, 2-vCPU sandbox): **p50 1.9 ms with NOTIFY vs 26
 polling only** (p95 2.8 ms vs 474 ms). Set `LISTEN_NOTIFY=0` to turn it off, e.g. behind
 a transaction-mode PgBouncer, which does not support `LISTEN`.
 
+**6. Debug any job from its detail page.** Click a job id on the dashboard (or open
+`http://localhost:8090/#job/42`, a link you can paste into a chat or an incident ticket)
+to see its payload, result, last error, and a **history of every attempt**: when it
+started, which worker ran it, how long it took, the exact error of each failed attempt and
+when the retry was due. For a workflow step it also draws the workflow as columns of
+steps with their status, each one clickable. The Jobs panel can be filtered by task name,
+and the **Open job #** box jumps straight to an id.
+
+<p align="center">
+  <img src="docs/job-detail-crash-recovery.png" alt="Job detail drawer: a slow job whose first worker was killed with kill -9; the history shows started on worker w0, failed with 'worker heartbeat timeout (requeued)' after 12.67 s, then started and succeeded on another worker" width="100%" />
+  <br>
+  <em>Real run: the first worker was killed with <code>kill -9</code> mid-job; history shows the heartbeat timeout and the second worker finishing it.</em>
+</p>
+
+```bash
+curl -s localhost:8090/jobs/42/events     # every status change, oldest first
+curl -s 'localhost:8090/api/jobs?task=send_welcome_email&status=dead'
+```
+
+How history is recorded: a Postgres trigger on `jobs` writes one row to `job_events` on
+every status change (`enqueued`, `started`, `failed`, `dead`, `retried`, `unblocked`,
+`cancelled`, `succeeded`). Because it lives in the database, every path is covered the
+same way, including jobs you enqueue inside your own transaction (rolled back means no
+history either), crash requeues by the monitor and cron runs. Heartbeats are not
+recorded. Deleting a job deletes its history.
+
+What it costs, measured on a 2-vCPU sandbox with local Postgres 16
+(`python scripts/bench_throughput.py`, 2,000 `echo` jobs, 4 worker threads, 3 rounds):
+**676 jobs/s with history vs 796 jobs/s without** (about 15% fewer), and about **500 bytes
+of disk per successful job** (3 events plus index). If you run near that limit or keep
+millions of jobs, turn it off without a code change:
+`ALTER DATABASE yourdb SET qforge.history = 'off';` (or per role, or per session).
+Jobs created before you upgrade have no history.
+
 ## Securing the API (tokens, read-only dashboard)
 
 Out of the box the API runs in **open mode** on `127.0.0.1`, so the quick start needs no
@@ -200,7 +234,8 @@ What to know:
 | Crashed-worker recovery | automatic: heartbeat + monitor, with lease fencing | heartbeats detect stalled jobs; you add a periodic task to retry them ([docs](https://procrastinate.readthedocs.io/en/main/howto/production/retry_stalled_jobs.html)) | automatic with `heartbeat_timeout` ([docs](https://janbjorge.github.io/pgqueuer/guides/heartbeat/)) | yes |
 | Recurring cron jobs | yes; safe with several schedulers; editable from the dashboard | yes, `@app.periodic` ([docs](https://procrastinate.readthedocs.io/en/stable/howto/advanced/cron.html)) | yes, `@pgq.schedule` ([docs](https://janbjorge.github.io/pgqueuer/guides/scheduling/)) | not verified |
 | DAG workflows built in | yes | not in the docs we read | not in the docs we read | not verified |
-| Dashboard | built in, with dead-letter retry, admin and read-only tokens | not verified | yes (listed in its README) | not verified |
+| Per-attempt history | yes: `job_events`, every attempt's worker, error, duration | yes: `procrastinate_events` table ([docs](https://procrastinate.readthedocs.io/en/main/howto/advanced/events.html)) | not verified | not verified |
+| Dashboard | built in, with job detail and history, dead-letter retry, admin and read-only tokens | not verified | yes (listed in its README) | not verified |
 | Maturity | young, single maintainer | mature | mature | mature |
 
 The honest pitch: pick QForge if you want a small, readable Postgres queue with DAG
@@ -379,6 +414,10 @@ curl -s localhost:8090/workflows -H 'content-type: application/json' -d '{
 
 The API supports admin and read-only tokens (see [Securing the API](#securing-the-api-tokens-read-only-dashboard))
 and refuses to run without them on a public interface. See [SECURITY.md](SECURITY.md).
+
+## Code of conduct
+
+See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 ## License
 

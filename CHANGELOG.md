@@ -7,6 +7,17 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Job detail page on the dashboard: payload, result, last error, worker, timings, and the
+  full attempt history. Deep link with `#job/<id>`. Workflow steps show the whole workflow
+  as columns of clickable steps with their status. Retry from the page.
+- Job history: a `job_events` table filled by a trigger on every status change
+  (`enqueued`, `started`, `failed`, `dead`, `retried`, `unblocked`, `cancelled`,
+  `succeeded`) with attempt number, worker, error, retry time and run duration.
+  `GET /jobs/{id}/events`. Turn off with `qforge.history = 'off'`.
+- `GET /api/jobs` accepts `task` and `queue` filters; the dashboard has a task filter and
+  an "open job #" box.
+- `scripts/bench_throughput.py` measures drain throughput with history on and off.
+- CODE_OF_CONDUCT.md.
 - API tokens with two roles. `API_TOKEN` (admin) can do everything; `API_READ_TOKEN`
   (read-only) can view jobs, workflows and schedules but gets `403` on any change.
   Comma-separated lists allow rotation. `python -m app token` generates a token.
@@ -30,6 +41,8 @@ All notable changes to this project are documented here. The format follows
 - `pip-audit` job in CI; issue and pull request templates; this changelog.
 
 ### Fixed
+- `GET /workflows/{id}` with a malformed id returned 500 (database error); it now
+  returns 422.
 - The worker no longer logs a false "lost lease" warning for a job that simply finished
   between two heartbeats.
 - Dashboard HTML escaping now covers quotes (values are also placed in attributes).
