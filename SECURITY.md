@@ -16,11 +16,15 @@ should get an acknowledgement within 7 days.
 
 ## Known limitations (by design, today)
 
-- **The HTTP API and dashboard have no authentication.** Anyone who can reach
-  port 8090 can enqueue jobs and retry dead ones. The default config binds to
-  `127.0.0.1`, and `docker-compose.yml` publishes ports on `127.0.0.1` only.
-  Do not expose the API on a public interface without putting an authenticating
-  reverse proxy in front of it.
+- **API auth is static bearer tokens** (`API_TOKEN` admin, `API_READ_TOKEN`
+  read-only). With no token set the API runs in open mode, which it refuses on a
+  non-loopback address unless `ALLOW_NO_AUTH=1`. Tokens are not encrypted in
+  transit by QForge itself: serve it behind HTTPS whenever it leaves localhost.
+  There is no built-in rate limit on failed attempts; tokens from
+  `python -m app token` are 256-bit random, so guessing is not practical, but
+  do not use short hand-made tokens.
+- Tokens have no per-user identity or audit log yet. Anyone holding the admin
+  token is "admin".
 - **Job payloads are stored as plain JSON in Postgres.** Do not put secrets in
   payloads; pass a reference (an id) and look the secret up inside the task.
 - **Task modules are imported code.** `--tasks` / `TASK_MODULES` runs whatever

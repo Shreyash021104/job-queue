@@ -7,6 +7,17 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- API tokens with two roles. `API_TOKEN` (admin) can do everything; `API_READ_TOKEN`
+  (read-only) can view jobs, workflows and schedules but gets `403` on any change.
+  Comma-separated lists allow rotation. `python -m app token` generates a token.
+- Dashboard sign-in screen and read-only mode: the token is kept in `sessionStorage`
+  and sent as a Bearer header; write buttons are hidden for read-only tokens.
+- `GET /api/whoami` (role of the current token) and unauthenticated `GET /healthz`.
+- The API refuses to start in open mode on a non-loopback address unless
+  `ALLOW_NO_AUTH=1`, and rejects tokens shorter than 16 characters.
+- Dashboard served with a strict Content-Security-Policy (inline script pinned by hash),
+  `nosniff`, `no-referrer` and `no-store` headers.
+- LAUNCH.md with draft posts (Shreyash rewrites and posts them himself).
 - Recurring cron jobs: `@task("name", cron="0 8 * * *")` in code, or create, pause,
   resume, run-now and delete schedules from the dashboard's Schedules panel, the HTTP API
   (`/schedules`, `/api/schedules`) or `Client.schedule(...)`. Standard 5-field cron in UTC

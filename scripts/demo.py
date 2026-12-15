@@ -15,7 +15,9 @@ BASE = os.getenv("BASE", "http://127.0.0.1:8090")
 
 
 def main() -> None:
-    c = httpx.Client(base_url=BASE, timeout=10)
+    token = os.getenv("API_TOKEN", "").split(",")[0].strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    c = httpx.Client(base_url=BASE, timeout=10, headers=headers)
 
     # Plain jobs
     for a, b in [(1, 2), (10, 5), (7, 7)]:

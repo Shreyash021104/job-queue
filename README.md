@@ -143,6 +143,53 @@ idle workers, local Postgres 16, 2-vCPU sandbox): **p50 1.9 ms with NOTIFY vs 26
 polling only** (p95 2.8 ms vs 474 ms). Set `LISTEN_NOTIFY=0` to turn it off, e.g. behind
 a transaction-mode PgBouncer, which does not support `LISTEN`.
 
+## Securing the API (tokens, read-only dashboard)
+
+Out of the box the API runs in **open mode** on `127.0.0.1`, so the quick start needs no
+setup. Before you put it on a server, give it tokens:
+
+```bash
+python -m app token                     # prints a random 256-bit token; run twice
+export API_TOKEN=<admin token>          # can do everything
+export API_READ_TOKEN=<read token>      # can only look (optional)
+API_HOST=0.0.0.0 python -m app api      # auth: on (1 admin, 1 read-only token(s))
+```
+
+```bash
+curl -s localhost:8090/api/stats                                        # 401
+curl -s localhost:8090/api/stats -H "Authorization: Bearer $API_READ_TOKEN"   # 200
+curl -s localhost:8090/jobs -H "Authorization: Bearer $API_READ_TOKEN" \
+     -H 'content-type: application/json' -d '{"task":"echo"}'           # 403, read-only
+curl -s localhost:8090/jobs -H "Authorization: Bearer $API_TOKEN" \
+     -H 'content-type: application/json' -d '{"task":"echo"}'           # 201
+```
+
+The dashboard asks for a token on first load ([screenshot](docs/dashboard-sign-in.png)). With a **read-only token** you see every
+job, workflow and schedule, but the Retry, Run now, Pause, Delete and Save buttons are
+gone, and the server refuses those calls anyway. Hand that token to on-call or support.
+
+<p align="center">
+  <img src="docs/dashboard-read-only.png" alt="Dashboard signed in with a read-only token: a READ-ONLY badge in the header, the Schedules and Jobs tables with no action buttons and no add-schedule form" width="100%" />
+</p>
+
+What to know:
+
+- **Safe by default.** With no token set, the API refuses to start on a non-loopback
+  address (`API_HOST=0.0.0.0`) unless you set `ALLOW_NO_AUTH=1` on purpose. Tokens shorter
+  than 16 characters are rejected at startup.
+- **Rotation without downtime.** Both variables take a comma-separated list. Add the new
+  token, move clients over, remove the old one, restart.
+- **How it is checked.** Tokens are compared as SHA-256 digests with
+  `hmac.compare_digest` against every configured token, so timing leaks nothing. Missing or
+  wrong token: `401` with `WWW-Authenticate: Bearer`. Valid read token on a write: `403`.
+- **The dashboard** keeps the token in `sessionStorage` (this tab only, gone when you close
+  it) and sends it as a header, never a cookie, so other sites cannot ride on it (no CSRF).
+  The page is served with a strict Content-Security-Policy that only allows its own
+  script, pinned by hash. `/healthz` stays open for load balancers.
+- **Use HTTPS** (a reverse proxy or your platform's TLS) whenever tokens cross a network.
+- Docker: `docker compose run --rm api token`, then set `API_TOKEN` and remove
+  `ALLOW_NO_AUTH` on the `api` service.
+
 ## How it compares
 
 | | QForge (this repo) | [Procrastinate](https://procrastinate.readthedocs.io/) | [PgQueuer](https://github.com/janbjorge/PgQueuer) | [River](https://pkg.go.dev/github.com/riverqueue/river) |
@@ -153,7 +200,7 @@ a transaction-mode PgBouncer, which does not support `LISTEN`.
 | Crashed-worker recovery | automatic: heartbeat + monitor, with lease fencing | heartbeats detect stalled jobs; you add a periodic task to retry them ([docs](https://procrastinate.readthedocs.io/en/main/howto/production/retry_stalled_jobs.html)) | automatic with `heartbeat_timeout` ([docs](https://janbjorge.github.io/pgqueuer/guides/heartbeat/)) | yes |
 | Recurring cron jobs | yes; safe with several schedulers; editable from the dashboard | yes, `@app.periodic` ([docs](https://procrastinate.readthedocs.io/en/stable/howto/advanced/cron.html)) | yes, `@pgq.schedule` ([docs](https://janbjorge.github.io/pgqueuer/guides/scheduling/)) | not verified |
 | DAG workflows built in | yes | not in the docs we read | not in the docs we read | not verified |
-| Dashboard | built in, with dead-letter retry | not verified | yes (listed in its README) | not verified |
+| Dashboard | built in, with dead-letter retry, admin and read-only tokens | not verified | yes (listed in its README) | not verified |
 | Maturity | young, single maintainer | mature | mature | mature |
 
 The honest pitch: pick QForge if you want a small, readable Postgres queue with DAG
@@ -303,7 +350,7 @@ worker within `STALE_SECONDS`.
 ### API
 
 ```bash
-# enqueue a job
+# enqueue a job (add -H "Authorization: Bearer $API_TOKEN" when auth is on)
 curl -s localhost:8090/jobs -H 'content-type: application/json' \
   -d '{"task":"add","payload":{"a":2,"b":3},"priority":5,"max_retries":3}'
 
@@ -330,8 +377,8 @@ curl -s localhost:8090/workflows -H 'content-type: application/json' -d '{
 
 ## Security
 
-The API has no authentication yet and binds to `127.0.0.1` by default. See
-[SECURITY.md](SECURITY.md) before exposing it anywhere.
+The API supports admin and read-only tokens (see [Securing the API](#securing-the-api-tokens-read-only-dashboard))
+and refuses to run without them on a public interface. See [SECURITY.md](SECURITY.md).
 
 ## License
 
