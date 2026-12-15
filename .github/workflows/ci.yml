@@ -46,7 +46,7 @@ jobs:
       - name: Create database + schema
         run: python scripts/migrate.py
 
-      - name: Run tests (SKIP LOCKED, retries, DAG, crash recovery, fencing, user tasks, cron schedules, LISTEN/NOTIFY)
+      - name: Run tests (SKIP LOCKED, retries, DAG, crash recovery, fencing, user tasks, cron schedules, LISTEN/NOTIFY, job history)
         run: python -m pytest -q
 
   # Known-vulnerability scan of the pinned dependencies (PyPI advisory data via OSV).
@@ -86,6 +86,9 @@ jobs:
             echo "job $id: $st"; [ "$st" = succeeded ] && break; sleep 1
           done
           [ "$st" = succeeded ]
+          # Its history must show the whole run, recorded by the database trigger.
+          curl -sf localhost:8090/jobs/$id/events \
+            | python -c 'import sys,json; k=[e["kind"] for e in json.load(sys.stdin)]; print(k); assert k==["enqueued","started","succeeded"], k'
       - name: Dead-letter a job, then retry it from the API
         run: |
           set -euo pipefail
