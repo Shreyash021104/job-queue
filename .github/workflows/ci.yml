@@ -46,7 +46,7 @@ jobs:
       - name: Create database + schema
         run: python scripts/migrate.py
 
-      - name: Run tests (SKIP LOCKED, retries, DAG, crash recovery, fencing, user tasks, cron schedules, LISTEN/NOTIFY, job history)
+      - name: Run tests (SKIP LOCKED, retries, DAG, crash recovery, fencing, user tasks, cron schedules, LISTEN/NOTIFY, job history, retention)
         run: python -m pytest -q
 
   # Known-vulnerability scan of the pinned dependencies (PyPI advisory data via OSV).
@@ -121,6 +121,22 @@ jobs:
             echo "ci-every-minute last job: $st"; [ "$st" = succeeded ] && break; sleep 1
           done
           [ "$st" = succeeded ]
+      - name: Retention deletes old finished jobs and their history
+        run: |
+          set -euo pipefail
+          curl -sf localhost:8090/api/retention \
+            | python -c 'import sys,json; p=json.load(sys.stdin)["policy"]; print(p); assert p["enabled"] and p["succeeded_hours"]==168'
+          # Pretend the welcome-email job from the first step finished 8 days ago.
+          docker compose exec -T db psql -U qforge -d jobqueue -v ON_ERROR_STOP=1 -c \
+            "UPDATE jobs SET finished_at = now() - interval '8 days', updated_at = now() - interval '8 days' WHERE task = 'send_welcome_email'"
+          curl -sf localhost:8090/api/retention \
+            | python -c 'import sys,json; e=json.load(sys.stdin)["eligible"]; print(e); assert e["succeeded"]>=1'
+          curl -sf -X POST localhost:8090/retention/run \
+            | python -c 'import sys,json; d=json.load(sys.stdin)["deleted"]; print(d); assert d["succeeded"]>=1'
+          [ "$(curl -sf 'localhost:8090/api/jobs?task=send_welcome_email')" = "[]" ]
+          left=$(docker compose exec -T db psql -U qforge -d jobqueue -Atc \
+            "SELECT count(*) FROM job_events e LEFT JOIN jobs j ON j.id = e.job_id WHERE j.id IS NULL")
+          [ "$left" = 0 ]
       - name: API tokens (admin vs read-only) on a second API instance
         run: |
           set -euo pipefail
