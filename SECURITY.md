@@ -31,6 +31,11 @@ should get an acknowledgement within 7 days.
   `job_events` and shown to anyone with a read-only token, so avoid raising
   exceptions whose message contains secrets or personal data. Deleting a job
   deletes its history.
+- **Retention limits how long that data lives.** By default finished jobs, their
+  payloads, results, errors and history are deleted after 7 days (succeeded,
+  cancelled) or 30 days (dead). Shorten these in the dashboard or with
+  `PUT /retention` if payloads hold personal data. Deleted rows can remain in
+  Postgres files until autovacuum reuses the space, and in your backups.
 - **Task modules are imported code.** `--tasks` / `TASK_MODULES` runs whatever
   module you name, with the worker's privileges. Only point it at your own code.
 - The Postgres password in `docker-compose.yml` is for local demos only.

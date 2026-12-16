@@ -177,6 +177,45 @@ millions of jobs, turn it off without a code change:
 `ALTER DATABASE yourdb SET qforge.history = 'off';` (or per role, or per session).
 Jobs created before you upgrade have no history.
 
+## Retention: the database stops growing
+
+Finished jobs and their history are deleted automatically after an age you choose per
+status. Defaults: **succeeded 7 days, dead 30 days** (kept longer so you can debug and
+retry them), **cancelled 7 days**. `0` keeps that status forever. Pending, running,
+blocked and retrying jobs are never touched. A workflow is deleted as a whole, only once
+it has finished and none of its steps is still running, because a running workflow
+needs its finished steps to decide what runs next.
+
+Change it from the **Storage & retention** panel on the dashboard (admin token), which
+also shows how big the `jobs` and history tables are, how many jobs are ready to delete
+right now, and what the last cleanup removed. **Clean up now** runs it immediately.
+
+<p align="center">
+  <img src="docs/dashboard-retention.png" alt="Storage and retention panel: retention of 7, 30 and 7 days, jobs table 280 KB, history table 224 KB, 200 jobs ready to delete" width="100%" />
+  <br>
+  <em>Real run: 300 jobs, 200 of them made 9 days old with SQL, before pressing Clean up now.</em>
+</p>
+
+```bash
+curl -s localhost:8090/api/retention          # policy, eligible counts, table sizes, last run
+curl -s -X PUT localhost:8090/retention -H 'content-type: application/json' \
+  -d '{"enabled":true,"succeeded_hours":24,"dead_hours":720,"cancelled_hours":24}'
+curl -s -X POST localhost:8090/retention/run  # purge now (works even with automatic cleanup off)
+```
+
+How it works: the monitor runs a pass every `RETENTION_INTERVAL_SECONDS` (default 60; `0`
+turns it off for that monitor). Each pass deletes in batches of `RETENTION_BATCH_SIZE`
+(default 1,000) rows, each batch its own short transaction using `FOR UPDATE SKIP LOCKED`,
+so two monitors never block each other and a big backlog never holds a long lock. History
+rows go with their job (`ON DELETE CASCADE`). The policy lives in one database row, so a
+change applies to every monitor on its next pass without a restart.
+
+Measured with `python scripts/bench_retention.py 100000` (2-vCPU sandbox, local Postgres 16,
+2 runs): **100,000 old jobs plus their 300,000 history rows deleted in 1.10 s** (about
+91,000 jobs/s) in batches of 1,000. Postgres does not shrink the table files on delete; it
+reuses the freed space for new jobs after autovacuum. Run `VACUUM FULL jobs, job_events`
+in a quiet window if you need the disk back.
+
 ## Securing the API (tokens, read-only dashboard)
 
 Out of the box the API runs in **open mode** on `127.0.0.1`, so the quick start needs no
@@ -235,6 +274,7 @@ What to know:
 | Recurring cron jobs | yes; safe with several schedulers; editable from the dashboard | yes, `@app.periodic` ([docs](https://procrastinate.readthedocs.io/en/stable/howto/advanced/cron.html)) | yes, `@pgq.schedule` ([docs](https://janbjorge.github.io/pgqueuer/guides/scheduling/)) | not verified |
 | DAG workflows built in | yes | not in the docs we read | not in the docs we read | not verified |
 | Per-attempt history | yes: `job_events`, every attempt's worker, error, duration | yes: `procrastinate_events` table ([docs](https://procrastinate.readthedocs.io/en/main/howto/advanced/events.html)) | not verified | not verified |
+| Deleting old jobs | automatic, per-status ages, editable from the dashboard | a builtin `remove_old_jobs` task you schedule yourself ([docs](https://procrastinate.readthedocs.io/en/main/howto/production/delete_finished_jobs.html)) | not verified | automatic, with `CompletedJobRetentionPeriod`, `CancelledJobRetentionPeriod` and `DiscardedJobRetentionPeriod` settings |
 | Dashboard | built in, with job detail and history, dead-letter retry, admin and read-only tokens | not verified | yes (listed in its README) | not verified |
 | Maturity | young, single maintainer | mature | mature | mature |
 
@@ -402,8 +442,8 @@ curl -s localhost:8090/workflows -H 'content-type: application/json' -d '{
 
 - ~~`LISTEN/NOTIFY` instead of polling~~ (done: workers wake on NOTIFY, polling is the
   fallback).
-- **Partition or archive** the `jobs` table by day; move terminal jobs to a history table so
-  the hot claimable set stays small.
+- **Partition or archive** the `jobs` table by day so dropping a whole day replaces row
+  deletes (retention by age is done: finished jobs are purged in batches).
 - ~~A scheduler for cron-style recurring jobs~~ (done: `schedules` table, fired by the
   monitor). Next: per-schedule time zones.
 - **Prometheus metrics** (claim latency, queue depth, retry rate) and alerting on dead-letter

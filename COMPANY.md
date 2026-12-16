@@ -36,19 +36,24 @@ The cron scheduler adds one query per second from the monitor. No paid APIs.
 Measured on 2026-12-16 (`scripts/bench_throughput.py`, 2,000 jobs, 4 threads, 3 rounds,
 same sandbox): job history costs about 15% throughput (676 jobs/s on vs 796 off) and about
 500 bytes of disk per successful job (3 events plus index). Example: 100,000 jobs a day
-adds roughly 50 MB a day of history until retention exists. `qforge.history = 'off'`
-removes the cost.
+adds roughly 50 MB a day of history. Since 2026-12-16 retention bounds this: finished jobs
+and their history are deleted after 7 days (succeeded, cancelled) or 30 days (dead).
+Measured on 2026-12-16 (`scripts/bench_retention.py 100000`, same sandbox, 2 runs): a jobs
+row plus indexes takes about 650 bytes and its 3 history rows about 490 bytes, and the purge
+deleted 100,000 jobs plus 300,000 history rows in 1.10 s. So at 100,000 jobs a day with
+7-day retention, the two tables level off around 0.8 GB (about 700,000 jobs) instead of
+growing about 110 MB a day forever. Not yet priced against a managed Postgres plan.
 
-## Executive status (updated 2026-12-16 00:10 IST)
+## Executive status (updated 2026-12-16 16:10 IST)
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | Every job can now be debugged from the dashboard, including crash recovery | Name decision pending (trademark) |
-| CPO | Job detail page with per-attempt history, workflow view and deep links | No search by payload; no cancel button for pending jobs |
-| CTO | 107 tests; history is a DB trigger so no code path can skip it | No metrics endpoint; cron UTC only |
-| CISO | Stored error text documented in SECURITY.md; history deleted with its job | No rate limit on failed tokens; no audit log |
-| COO | compose-smoke now checks a real job's history | No tagged release or publish workflow |
-| CMO | Real crash-recovery screenshot in README; CODE_OF_CONDUCT.md added | Nothing posted yet (name first) |
-| CFO | History measured: about 15% throughput, about 500 B per job, off switch | `jobs` and `job_events` grow forever (no retention) |
+| CEO | First outside contributor (PR #17); storage now bounded by default | Name decision pending (trademark) |
+| CPO | Storage & retention panel: sizes, ready-to-delete count, Clean up now | No cancel button for pending jobs; no search by payload |
+| CTO | 121 tests; purge never deletes steps of a running workflow | No metrics endpoint; cron UTC only |
+| CISO | Payloads and errors now expire (7/30 days); SECURITY.md updated | No rate limit on failed tokens; no audit log |
+| COO | compose-smoke ages a real job and purges it | No tagged release or publish workflow |
+| CMO | Retention screenshot and a cleanup comparison row in README | Nothing posted yet (name first) |
+| CFO | Purge measured: 100,000 jobs in 1.1 s; tables level off near 0.8 GB at 100k jobs/day | No priced monthly cost example yet |
 | GC | No new dependency. MIT, permissive deps | "QFORGE" pending US trademark application 99717065 [5] |
 
 ## Roadmap (prioritized)
@@ -61,8 +66,8 @@ removes the cost.
 7. [ ] Pip-installable package with a `qforge`-style CLI (after the naming decision) [COO]
 8. [x] API auth (admin and read-only tokens) and a read-only dashboard mode [CISO] (2026-12-15)
 9. [x] Job detail page: payload, result, attempt history; workflow DAG view [CPO] (2026-12-16)
-10. [ ] Prometheus metrics endpoint (queue depth, claim latency, dead-letter rate) [CTO]
-11. [ ] Retention: delete finished jobs (and their history) after N days. Next up [CFO/CTO]
+10. [ ] Prometheus metrics endpoint (queue depth, claim latency, dead-letter rate). Next up [CTO]
+11. [x] Retention: delete finished jobs (and their history) after N days, dashboard panel [CFO/CTO] (2026-12-16)
 12. [ ] Async (`async def`) task support [CTO]
 13. [ ] Semver release, CHANGELOG, container publish workflow [COO]
 14. [x] LAUNCH.md (drafted 2026-12-15) and good first issues (opened 2026-12-16) [CMO]
@@ -81,7 +86,7 @@ removes the cost.
 - [x] CONTRIBUTING.md, CODE_OF_CONDUCT.md (2026-12-16), issue/PR templates (2026-12-14), 3 good first issues opened 2026-12-16 [COO/CMO]
 - [ ] Semver tagged release with CHANGELOG.md. CHANGELOG.md exists; no tag yet [COO]
 - [ ] Package or container publishing workflow, with steps for Shreyash [COO]
-- [ ] Cost and business model section with measured numbers. Measured above; needs a cost-per-month example [CFO]
+- [ ] Cost and business model section with measured numbers. Throughput, history and retention measured above (steady-state disk example added 2026-12-16); needs a priced monthly example [CFO]
 - [ ] Repo description, homepage and topics via the REST API. Description and topics set; no homepage [CMO]
 - [x] LAUNCH.md drafted per the social post rules (2026-12-15; drafts only, Shreyash posts) [CMO]
 
@@ -92,8 +97,9 @@ removes the cost.
    name will be published.
 2. **Required checks.** Consider adding `compose-smoke` and `pip-audit` to the required status checks.
 3. **Publishing.** PyPI and/or GHCR. This needs your accounts and secrets.
-4. **Dependabot PRs #2 to #10** are open. fastapi 0.140 to 0.167 and websockets 16 to 17 are big jumps; they are not ours to merge.
-5. **Launch posts.** LAUNCH.md has drafts. Rewrite and post them yourself, after the name decision.
+4. **First outside contributor.** gaurav-d03 opened PR #17 (good first issue #14), which you merged. A thank-you from you, and pointing them at #15 or #16, would help keep them.
+5. **Dependabot PRs #2 to #10** are open. fastapi 0.140 to 0.167 and websockets 16 to 17 are big jumps; they are not ours to merge.
+6. **Launch posts.** LAUNCH.md has drafts. Rewrite and post them yourself, after the name decision.
 
 ## Sources
 1. Procrastinate docs: https://procrastinate.readthedocs.io/
@@ -116,7 +122,12 @@ removes the cost.
 18. r/Python flair wiki (mirror): https://axebps-redlib.hf.space/r/Python/wiki/flair
 19. Procrastinate, statistics on job executions (`procrastinate_events`): https://procrastinate.readthedocs.io/en/main/howto/advanced/events.html
 20. Oban error handling (errors stored per attempt with `at`, `attempt`, `error`): https://oban.hexdocs.pm/error_handling.html
+21. Oban Pruner (deletes completed, cancelled, discarded jobs by age; `max_age` default 60s, `limit` 10,000): https://oban.hexdocs.pm/Oban.Pruner.html
+22. Procrastinate, delete finished jobs (`remove_old_jobs`, `delete_jobs`): https://procrastinate.readthedocs.io/en/main/howto/production/delete_finished_jobs.html
+23. River `Config` retention periods: https://pkg.go.dev/github.com/riverqueue/river
 
+Not verified (2026-12-16): River's default retention values (read only from a summary of
+its package page); PgQueuer's cleanup options.
 Not verified: whether Procrastinate or River ship a built-in dashboard or DAG workflows
 (not found in the pages read), and River's periodic-job support (its docs were not read).
 PgQueuer's scheduling page does not describe missed-run catch-up.
@@ -144,3 +155,8 @@ Not verified (2026-12-15): whether pg-boss's or PgQueuer's dashboards have built
   durations, a workflow view and deep links (CPO), bundled with a workflow-id 500 fix, a
   measured cost and off switch (CFO), CODE_OF_CONDUCT.md and good first issues. Retention
   is next. Minutes: [meetings/2026-12-16-0010.md](meetings/2026-12-16-0010.md)
+- **2026-12-16 16:10 IST**: Fifth meeting. Shipped retention (CFO): finished jobs and their
+  history deleted after 7/30/7 days by status, batched in the monitor, workflows deleted only
+  whole and finished, API and a dashboard Storage & retention panel. CTO switched from metrics
+  after confirming a hand-written delete breaks running workflows. Metrics are next.
+  Minutes: [meetings/2026-12-16-1610.md](meetings/2026-12-16-1610.md)
