@@ -3,8 +3,10 @@ stops heartbeating; this loop notices jobs whose heartbeat has gone stale and
 requeues them so another worker picks them up. Without this, a crash would leave
 a job stuck in 'running' forever.
 
-It also runs the cron scheduler: once a second it turns due schedules into jobs.
-Running two monitors is safe; see Store.tick_schedules."""
+It also runs the cron scheduler: once a second it turns due schedules into jobs,
+and retention: every RETENTION_INTERVAL_SECONDS it deletes finished jobs older than
+the retention policy. Running two monitors is safe; see Store.tick_schedules and
+Store.purge."""
 from __future__ import annotations
 
 import signal
@@ -12,6 +14,19 @@ import time
 
 from .config import cfg
 from .db import Store, backoff_delay
+
+
+def purge_once(store: Store) -> dict | None:
+    """One retention pass, if the stored policy has automatic cleanup on."""
+    policy = store.get_retention()
+    if not policy["enabled"]:
+        return None
+    out = store.purge(policy, batch_size=cfg.retention_batch_size)
+    if out["jobs"]:
+        print(f"retention: deleted {out['jobs']} finished job(s) "
+              f"(succeeded {out['succeeded']}, dead {out['dead']}, cancelled {out['cancelled']}, "
+              f"{out['workflows']} workflow(s) with {out['workflow_jobs']} step(s))", flush=True)
+    return out
 
 
 def run() -> None:
@@ -27,8 +42,9 @@ def run() -> None:
     signal.signal(signal.SIGTERM, stop)
 
     print(f"monitor up: requeue jobs with heartbeat older than {cfg.stale_seconds}s; "
-          f"cron scheduler on", flush=True)
+          f"cron scheduler on; retention every {cfg.retention_interval_seconds:g}s", flush=True)
     tick = 0
+    next_purge = time.monotonic() + 5   # let workers and the API start first
     while running:
         if tick % 3 == 0:
             try:
@@ -45,6 +61,12 @@ def run() -> None:
                     print(f"scheduler: {r['name']} skipped: {r['skipped']}", flush=True)
         except Exception as e:  # noqa: BLE001
             print(f"scheduler error: {e}", flush=True)
+        if cfg.retention_interval_seconds > 0 and time.monotonic() >= next_purge:
+            next_purge = time.monotonic() + cfg.retention_interval_seconds
+            try:
+                purge_once(store)
+            except Exception as e:  # noqa: BLE001
+                print(f"retention error: {e}", flush=True)
         tick += 1
         time.sleep(1)
     store.close()

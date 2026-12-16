@@ -175,6 +175,28 @@ END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS jobs_history ON jobs;
 CREATE TRIGGER jobs_history AFTER INSERT OR UPDATE OF status ON jobs
   FOR EACH ROW EXECUTE FUNCTION qforge_job_event();
+
+-- Retention: finished jobs (and, through ON DELETE CASCADE, their history) are
+-- deleted after a per-status age. One row holds the policy so the API, the
+-- dashboard and every monitor share it without a restart. 0 hours = keep forever.
+CREATE TABLE IF NOT EXISTS retention_policy (
+  id              smallint PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  enabled         boolean NOT NULL DEFAULT true,
+  succeeded_hours int NOT NULL DEFAULT 168 CHECK (succeeded_hours >= 0),  -- 7 days
+  dead_hours      int NOT NULL DEFAULT 720 CHECK (dead_hours >= 0),       -- 30 days
+  cancelled_hours int NOT NULL DEFAULT 168 CHECK (cancelled_hours >= 0),  -- 7 days
+  last_run_at     timestamptz,
+  last_deleted    jsonb NOT NULL DEFAULT '{}',
+  total_deleted   bigint NOT NULL DEFAULT 0,
+  updated_at      timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO retention_policy (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+-- Lets the purge find the oldest finished stand-alone jobs without a full scan.
+-- (Cancelled DAG steps have no finished_at, hence the COALESCE.)
+CREATE INDEX IF NOT EXISTS jobs_finished_idx
+  ON jobs (status, (COALESCE(finished_at, updated_at)))
+  WHERE status IN ('succeeded', 'dead', 'cancelled') AND workflow_id IS NULL;
 """
 
 # Every value job_events.kind can take (the dashboard colours each one).
@@ -211,7 +233,157 @@ def enqueue_in(conn, task: str, payload: dict | None = None, *, queue: str = "de
     ).fetchone()
 
 
-class Store:
+# ── Retention ─────────────────────────────────────────────────────────────
+# Finished stand-alone job statuses the purge deletes, and the policy column that
+# holds each one's maximum age in hours.
+RETENTION_FIELDS = {"succeeded": "succeeded_hours", "dead": "dead_hours",
+                    "cancelled": "cancelled_hours"}
+MAX_RETENTION_HOURS = 87_600   # 10 years
+
+_JOB_AGE = "COALESCE(finished_at, updated_at)"
+
+# A finished workflow is deleted as a whole (its steps go with it through ON
+# DELETE CASCADE), never step by step: _advance_workflow decides what to unblock
+# from the steps that are 'succeeded', so deleting one step of a workflow that is
+# still running would strand the steps that depend on it. A workflow qualifies
+# once it is succeeded/failed, none of its steps is still active (a parallel step
+# of a failed workflow may still be running) and its newest step is old enough.
+_WF_DOOMED = """
+  SELECT w.id,
+         (SELECT count(*) FROM jobs j WHERE j.workflow_id = w.id) AS njobs
+  FROM workflows w
+  WHERE ((w.status = 'succeeded' AND %(s)s > 0) OR (w.status = 'failed' AND %(d)s > 0))
+    AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.workflow_id = w.id
+                    AND j.status IN ('pending', 'running', 'failed', 'blocked'))
+    AND COALESCE((SELECT max(COALESCE(j.finished_at, j.updated_at)) FROM jobs j
+                  WHERE j.workflow_id = w.id), w.created_at)
+        < now() - make_interval(hours => CASE w.status WHEN 'succeeded' THEN %(s)s ELSE %(d)s END)
+"""
+
+
+def _check_hours(name: str, v: Any) -> int:
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= MAX_RETENTION_HOURS:
+        raise ValueError(f"{name} must be a whole number of hours from 0 to {MAX_RETENTION_HOURS}")
+    return v
+
+
+class RetentionMixin:
+    """Retention for Store: read/change the policy, preview it, and purge.
+
+    Deletes happen in small batches, each in its own short transaction, with
+    FOR UPDATE SKIP LOCKED so that two monitors purging at once never wait on (or
+    double-count) each other, and a big backlog never holds a long lock on `jobs`.
+    """
+    pool: ConnectionPool
+
+    def get_retention(self) -> dict:
+        with self.pool.connection() as conn:
+            return conn.execute("SELECT * FROM retention_policy WHERE id = 1").fetchone()
+
+    def set_retention(self, *, enabled: Optional[bool] = None, **hours: int) -> dict:
+        """Change any of enabled / succeeded_hours / dead_hours / cancelled_hours."""
+        sets, args = [], []
+        if enabled is not None:
+            sets.append("enabled = %s"); args.append(bool(enabled))
+        for col, v in hours.items():
+            if col not in RETENTION_FIELDS.values():
+                raise ValueError(f"unknown retention field {col!r}")
+            if v is not None:
+                sets.append(f"{col} = %s"); args.append(_check_hours(col, v))
+        with self.pool.connection() as conn:
+            if not sets:
+                return conn.execute("SELECT * FROM retention_policy WHERE id = 1").fetchone()
+            return conn.execute(
+                f"UPDATE retention_policy SET {', '.join(sets)}, updated_at = now() "
+                "WHERE id = 1 RETURNING *", args).fetchone()
+
+    @staticmethod
+    def _policy_hours(policy: dict) -> dict[str, int]:
+        return {status: _check_hours(col, policy.get(col, 0) or 0)
+                for status, col in RETENTION_FIELDS.items()}
+
+    def retention_preview(self, policy: Optional[dict] = None) -> dict:
+        """What a purge would delete right now, without deleting anything, plus
+        table sizes and the age of the oldest finished job of each status."""
+        hours = self._policy_hours(policy or self.get_retention())
+        with self.pool.connection() as conn:
+            eligible = {}
+            for status, h in hours.items():
+                eligible[status] = 0 if h == 0 else conn.execute(
+                    f"""SELECT count(*) AS n FROM jobs
+                        WHERE status = %s AND workflow_id IS NULL
+                          AND {_JOB_AGE} < now() - make_interval(hours => %s)""",
+                    (status, h)).fetchone()["n"]
+            wf = conn.execute(
+                f"SELECT count(*) AS n, COALESCE(sum(njobs), 0) AS jobs FROM ({_WF_DOOMED}) x",
+                {"s": hours["succeeded"], "d": hours["dead"]}).fetchone()
+            eligible["workflows"] = wf["n"]
+            eligible["workflow_jobs"] = int(wf["jobs"])
+            oldest = {r["status"]: r["at"] for r in conn.execute(
+                f"""SELECT status, min({_JOB_AGE}) AS at FROM jobs
+                    WHERE status IN ('succeeded', 'dead', 'cancelled')
+                    GROUP BY status""").fetchall()}
+            storage = conn.execute(
+                """SELECT pg_total_relation_size('jobs') AS jobs_bytes,
+                          pg_total_relation_size('job_events') AS history_bytes,
+                          pg_total_relation_size('workflows') AS workflows_bytes""").fetchone()
+        return {"eligible": eligible, "oldest_finished": oldest, "storage": storage}
+
+    def purge(self, policy: Optional[dict] = None, *, batch_size: int = 1000,
+              max_batches: int = 20, record: bool = True) -> dict:
+        """Delete finished jobs older than the policy allows; return counts.
+
+        policy defaults to the stored one (its `enabled` flag is not checked here:
+        it only switches the monitor's automatic runs, so "purge now" still works).
+        At most max_batches batches of batch_size rows per status are deleted per
+        call, so one call is bounded; the monitor simply calls again next tick.
+        With record, the result is saved as the policy's last run."""
+        if batch_size < 1 or max_batches < 1:
+            raise ValueError("batch_size and max_batches must be >= 1")
+        hours = self._policy_hours(policy or self.get_retention())
+        out = {"succeeded": 0, "dead": 0, "cancelled": 0, "workflows": 0, "workflow_jobs": 0}
+        for status, h in hours.items():
+            if h == 0:
+                continue
+            for _ in range(max_batches):
+                with self.pool.connection() as conn:
+                    n = len(conn.execute(
+                        f"""WITH doomed AS (
+                              SELECT id FROM jobs
+                              WHERE status = %s AND workflow_id IS NULL
+                                AND {_JOB_AGE} < now() - make_interval(hours => %s)
+                              ORDER BY {_JOB_AGE}
+                              LIMIT %s
+                              FOR UPDATE SKIP LOCKED)
+                            DELETE FROM jobs j USING doomed d WHERE j.id = d.id
+                            RETURNING j.id""", (status, h, batch_size)).fetchall())
+                out[status] += n
+                if n < batch_size:
+                    break
+        if hours["succeeded"] or hours["dead"]:
+            for _ in range(max_batches):
+                with self.pool.connection() as conn:
+                    rows = conn.execute(
+                        f"""WITH doomed AS ({_WF_DOOMED} LIMIT %(lim)s FOR UPDATE OF w SKIP LOCKED)
+                            DELETE FROM workflows w USING doomed d WHERE w.id = d.id
+                            RETURNING d.njobs""",
+                        {"s": hours["succeeded"], "d": hours["dead"],
+                         "lim": batch_size}).fetchall()
+                out["workflows"] += len(rows)
+                out["workflow_jobs"] += sum(r["njobs"] for r in rows)
+                if len(rows) < batch_size:
+                    break
+        out["jobs"] = out["succeeded"] + out["dead"] + out["cancelled"] + out["workflow_jobs"]
+        if record:
+            with self.pool.connection() as conn:
+                conn.execute(
+                    """UPDATE retention_policy SET last_run_at = now(), last_deleted = %s::jsonb,
+                              total_deleted = total_deleted + %s WHERE id = 1""",
+                    (json.dumps(out), out["jobs"]))
+        return out
+
+
+class Store(RetentionMixin):
     def __init__(self, database_url: str):
         conninfo = database_url.replace("postgres://", "postgresql://", 1)
         self.pool = ConnectionPool(conninfo, min_size=1, max_size=12, open=True,

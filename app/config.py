@@ -37,6 +37,12 @@ class Config:
     # (e.g. the monitor was down) is skipped instead of fired late.
     schedule_max_lateness_seconds: float = float(os.getenv("SCHEDULE_MAX_LATENESS_SECONDS", "600"))
 
+    # Retention (runs inside the monitor): how often to delete finished jobs older
+    # than the policy (set the policy itself from the dashboard or PUT /retention),
+    # and how many rows one batch deletes. 0 turns the automatic purge off here.
+    retention_interval_seconds: float = float(os.getenv("RETENTION_INTERVAL_SECONDS", "60"))
+    retention_batch_size: int = int(os.getenv("RETENTION_BATCH_SIZE", "1000"))
+
     # Retry backoff: delay = min(base * 2**retry_count, cap)
     backoff_base_seconds: float = float(os.getenv("BACKOFF_BASE_SECONDS", "2"))
     backoff_cap_seconds: float = float(os.getenv("BACKOFF_CAP_SECONDS", "60"))

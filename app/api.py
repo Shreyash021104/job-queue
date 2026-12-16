@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from .auth import Auth, Role
 from .config import cfg
-from .db import Store
+from .db import MAX_RETENTION_HOURS, Store
 
 log = logging.getLogger("qforge.api")
 
@@ -135,6 +135,16 @@ class ScheduleState(BaseModel):
 
 
 ScheduleName = PathParam(min_length=1, max_length=200)
+
+RetentionHours = Field(ge=0, le=MAX_RETENTION_HOURS,
+                       description="Delete after this many hours; 0 keeps them forever.")
+
+
+class RetentionBody(BaseModel):
+    enabled: bool = Field(description="Let the monitor purge automatically.")
+    succeeded_hours: int = RetentionHours
+    dead_hours: int = RetentionHours
+    cancelled_hours: int = RetentionHours
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -287,3 +297,31 @@ async def run_schedule_now(name: str = ScheduleName, _: Role = Admin):
 async def delete_schedule(name: str = ScheduleName, _: Role = Admin):
     if not _store.delete_schedule(name):
         raise HTTPException(404, "schedule not found")
+
+
+# ── Retention ─────────────────────────────────────────────────────────────
+def _retention_view() -> dict:
+    return {"policy": _store.get_retention(), **_store.retention_preview()}
+
+
+@app.get("/api/retention")
+async def get_retention(_: Role = Read):
+    """The retention policy, what it would delete right now (`eligible`), how much
+    disk the queue tables use, the oldest finished job of each status, and the
+    last automatic or manual purge."""
+    return jsonable_encoder(_retention_view())
+
+
+@app.put("/retention")
+async def set_retention(body: RetentionBody, _: Role = Admin):
+    """Change how long finished jobs (and their history) are kept. Takes effect on
+    the monitor's next pass; no restart needed."""
+    _store.set_retention(**body.model_dump())
+    return jsonable_encoder(_retention_view())
+
+
+@app.post("/retention/run")
+async def run_retention(_: Role = Admin):
+    """Purge now with the current policy (even when automatic cleanup is off).
+    Bounded per call; call again if `jobs` equals a full batch."""
+    return {"deleted": _store.purge(), **jsonable_encoder(_retention_view())}

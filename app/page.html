@@ -79,7 +79,14 @@
   .dag .deps { color:var(--muted); font-size:10.5px; margin-top:3px; }
   .ev-started{color:var(--blue);} .ev-succeeded{color:var(--green);} .ev-failed{color:var(--amber);} .ev-dead{color:var(--red);}
   .ev-retried{color:var(--purple);} .ev-unblocked{color:var(--purple);} .ev-cancelled{color:var(--amber);} .ev-enqueued{color:var(--muted);}
-  @media (max-width:800px){ .cards{grid-template-columns:repeat(3,1fr);} .wrap{padding:16px;} }
+  .ret { display:flex; flex-wrap:wrap; gap:10px 18px; align-items:center; margin:0 0 12px; font-size:12.5px; }
+  .ret label { display:flex; align-items:center; gap:6px; }
+  .ret input[type=number] { width:70px; background:#0b0e14; color:var(--fg); border:1px solid var(--border); border-radius:6px; font:12px ui-monospace,monospace; padding:4px 6px; }
+  .ret input:disabled { opacity:.6; }
+  .ret button { cursor:pointer; } .ret button.save { color:var(--green); }
+  .stats3 { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
+  .stats3 .card .v { font-size:18px; }
+  @media (max-width:800px){ .cards{grid-template-columns:repeat(3,1fr);} .stats3{grid-template-columns:repeat(2,1fr);} .wrap{padding:16px;} }
 </style>
 </head>
 <body>
@@ -140,6 +147,26 @@
         <tbody id="rows"></tbody>
       </table>
     </div>
+  </div>
+</div>
+<div class="wrap" style="padding-top:0">
+  <div class="panel" id="retention">
+    <h2><span>Storage &amp; retention</span> <span class="muted grow" style="text-transform:none; font-weight:400;">· finished jobs and their history are deleted after these ages · 0 = keep forever</span></h2>
+    <form class="ret" id="ret-form" aria-label="Retention policy">
+      <label>Succeeded <input type="number" name="succeeded" min="0" max="3650" step="any" aria-label="Keep succeeded jobs for days" /> days</label>
+      <label>Dead <input type="number" name="dead" min="0" max="3650" step="any" aria-label="Keep dead jobs for days" /> days</label>
+      <label>Cancelled <input type="number" name="cancelled" min="0" max="3650" step="any" aria-label="Keep cancelled jobs for days" /> days</label>
+      <label><input type="checkbox" name="enabled" /> automatic cleanup</label>
+      <button type="submit" class="save write">Save policy</button>
+      <button type="button" class="danger write" id="ret-run" title="Delete everything the policy allows, now">Clean up now</button>
+    </form>
+    <div class="stats3">
+      <div class="card"><div class="k">Jobs table</div><div class="v" id="r-jobs">–</div></div>
+      <div class="card"><div class="k">History table</div><div class="v" id="r-hist">–</div></div>
+      <div class="card"><div class="k">Ready to delete</div><div class="v" id="r-due">–</div></div>
+      <div class="card"><div class="k">Deleted so far</div><div class="v" id="r-total">–</div></div>
+    </div>
+    <div class="muted" id="r-note" style="margin-top:10px; font-size:12px"></div>
   </div>
 </div>
 <div id="detail" role="dialog" aria-modal="true" aria-labelledby="d-title">
@@ -384,16 +411,68 @@ $("d-retry").addEventListener("click", async () => {
   toast(r.ok ? `Job ${id} requeued` : `Retry failed: ${body.detail || r.status}`);
   renderDetail(id).catch(() => {}); refresh().catch(() => {});
 });
+// ── Storage & retention. The form shows days; the API stores whole hours.
+let retDirty = false;
+const bytes = (n) => n < 1024 ? n + " B" : n < 1048576 ? (n / 1024).toFixed(0) + " KB" : n < 1073741824 ? (n / 1048576).toFixed(1) + " MB" : (n / 1073741824).toFixed(2) + " GB";
+const days = (h) => +(h / 24).toFixed(2);
+function fillRetention(r, force) {
+  const p = r.policy, f = $("ret-form");
+  if (force || !retDirty) {
+    f.succeeded.value = days(p.succeeded_hours); f.dead.value = days(p.dead_hours);
+    f.cancelled.value = days(p.cancelled_hours); f.enabled.checked = p.enabled; retDirty = false;
+  }
+  const e = r.eligible, due = e.succeeded + e.dead + e.cancelled + e.workflow_jobs;
+  $("r-jobs").textContent = bytes(r.storage.jobs_bytes);
+  $("r-hist").textContent = bytes(r.storage.history_bytes);
+  $("r-due").textContent = due.toLocaleString();
+  $("r-due").title = `succeeded ${e.succeeded}, dead ${e.dead}, cancelled ${e.cancelled}, ${e.workflows} finished workflow(s) with ${e.workflow_jobs} step(s)`;
+  $("r-total").textContent = (+p.total_deleted).toLocaleString();
+  const o = r.oldest_finished, oldest = ["succeeded", "dead", "cancelled"].filter(k => o[k]).map(k => `${k} ${ago(o[k]).replace(" ago", "")}`);
+  const last = p.last_run_at ? `Last cleanup ${ago(p.last_run_at)}: ${(p.last_deleted && p.last_deleted.jobs) || 0} deleted.` : "No cleanup has run yet.";
+  $("r-note").textContent = `${last} ${p.enabled ? "The monitor cleans up automatically." : "Automatic cleanup is off; use Clean up now."}`
+    + (oldest.length ? ` Oldest finished: ${oldest.join(", ")}.` : "");
+}
+async function refreshRetention(force) {
+  const r = await api("/api/retention"); if (r.ok) fillRetention(await r.json(), force);
+}
+$("ret-form").addEventListener("input", () => { retDirty = true; });
+$("ret-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target, hrs = (v) => Math.round(parseFloat(v || "0") * 24);
+  const body = { enabled: f.enabled.checked, succeeded_hours: hrs(f.succeeded.value),
+                 dead_hours: hrs(f.dead.value), cancelled_hours: hrs(f.cancelled.value) };
+  if ([body.succeeded_hours, body.dead_hours, body.cancelled_hours].some(h => !(h >= 0))) { toast("Days must be 0 or more"); return; }
+  const r = await api("/retention", { method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const out = await r.json().catch(() => ({}));
+  if (r.ok) { toast("Retention policy saved"); fillRetention(out, true); }
+  else toast(`Not saved: ${typeof out.detail === "string" ? out.detail : (out.detail || [])[0]?.msg || r.status}`);
+});
+$("ret-run").addEventListener("click", async () => {
+  const due = $("r-due").textContent;
+  if (!confirm(`Delete ${due} finished job(s) and their history now? This cannot be undone.`)) return;
+  $("ret-run").disabled = true;
+  const r = await api("/retention/run", { method: "POST" });
+  const out = await r.json().catch(() => ({}));
+  $("ret-run").disabled = false;
+  toast(r.ok ? `Deleted ${out.deleted.jobs} job(s)` : `Cleanup failed: ${out.detail || r.status}`);
+  if (r.ok) fillRetention(out, false);
+  refresh().catch(() => {});
+});
 $("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   setToken($("login-token").value.trim()); $("login-token").value = "";
   try { await start(); } catch {}
 });
 $("signout").addEventListener("click", () => showLogin("Signed out."));
-async function start() { await whoami(); await refresh(); await refreshSchedules(); routeFromHash(); }
+async function start() {
+  const me = await whoami(); await refresh(); await refreshSchedules(); await refreshRetention(true);
+  [...$("ret-form").querySelectorAll("input")].forEach(i => i.disabled = me.role !== "admin");
+  routeFromHash();
+}
 start().catch(() => {});
 setInterval(() => { if (signedIn) refresh().catch(() => {}); }, 1000);
 setInterval(() => { if (signedIn) refreshSchedules().catch(() => {}); }, 2000);
+setInterval(() => { if (signedIn) refreshRetention(false).catch(() => {}); }, 5000);
 setInterval(() => { if (signedIn && openJob != null) renderDetail(openJob).catch(() => {}); }, 2000);
 </script>
 </body>
