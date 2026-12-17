@@ -40,6 +40,13 @@ should get an acknowledgement within 7 days.
   read-only one. Metrics carry task, queue and schedule names and counts, never
   payloads, results or error text. The `job_counters` and `job_runtime` totals
   are not deleted by retention, but they hold only those names and numbers.
+- **Cancelling needs the admin token** (single job, workflow and bulk). Bulk
+  cancel with no task, queue or schedule filter is refused unless the request
+  says `all: true`, so an empty body cannot cancel every waiting job by
+  accident. The optional cancel reason (up to 500 characters) is stored in
+  `last_error` and `job_events` and shown to read-only users; do not put
+  secrets in it. A running job is never killed: it stops only when its task
+  checks, so cancelling cannot interrupt a task halfway through a write.
 - **Task modules are imported code.** `--tasks` / `TASK_MODULES` runs whatever
   module you name, with the worker's privileges. Only point it at your own code.
 - The Postgres password in `docker-compose.yml` is for local demos only.

@@ -46,7 +46,7 @@ jobs:
       - name: Create database + schema
         run: python scripts/migrate.py
 
-      - name: Run tests (SKIP LOCKED, retries, DAG, crash recovery, fencing, user tasks, cron schedules, LISTEN/NOTIFY, job history, retention, metrics)
+      - name: Run tests (SKIP LOCKED, retries, DAG, crash recovery, fencing, user tasks, cron schedules, LISTEN/NOTIFY, job history, retention, metrics, cancel)
         run: python -m pytest -q
 
   # Known-vulnerability scan of the pinned dependencies (PyPI advisory data via OSV).
@@ -148,6 +148,34 @@ jobs:
           grep -E '^qforge_queue_depth|^qforge_jobs\{' metrics.txt | head -5
           curl -sf 'localhost:8090/api/metrics/tasks?minutes=60' \
             | python -c 'import sys,json; t={x["task"]:x for x in json.load(sys.stdin)["tasks"]}; print(t["fail_always"]); assert t["fail_always"]["dead"]>=1'
+      - name: Cancel a running job, then bulk-cancel waiting jobs
+        run: |
+          set -euo pipefail
+          id=$(curl -sf localhost:8090/jobs -H 'content-type: application/json' \
+                -d '{"task":"slow","payload":{"seconds":120}}' \
+                | python -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+          for i in $(seq 1 30); do
+            st=$(curl -sf localhost:8090/jobs/$id | python -c 'import sys,json; print(json.load(sys.stdin)["status"])')
+            [ "$st" = running ] && break; sleep 0.5
+          done
+          [ "$st" = running ]
+          [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST localhost:8090/jobs/$id/cancel)" = 202 ]
+          for i in $(seq 1 30); do
+            st=$(curl -sf localhost:8090/jobs/$id | python -c 'import sys,json; print(json.load(sys.stdin)["status"])')
+            echo "job $id: $st"; [ "$st" = cancelled ] && break; sleep 0.5
+          done
+          [ "$st" = cancelled ]
+          curl -sf localhost:8090/jobs/$id/events \
+            | python -c 'import sys,json; k=[e["kind"] for e in json.load(sys.stdin)]; print(k); assert k[-2:]==["cancel_requested","cancelled"], k'
+          # Nobody serves the "ci-parked" queue, so these wait until we cancel them.
+          for i in 1 2 3; do
+            curl -sf localhost:8090/jobs -H 'content-type: application/json' \
+                 -d '{"task":"echo","queue":"ci-parked"}' > /dev/null
+          done
+          curl -sf localhost:8090/jobs/cancel -H 'content-type: application/json' \
+               -d '{"queue":"ci-parked","dry_run":true}' | grep -q '"matched":3'
+          curl -sf localhost:8090/jobs/cancel -H 'content-type: application/json' \
+               -d '{"queue":"ci-parked"}' | grep -q '"cancelled":3'
       - name: API tokens (admin vs read-only) on a second API instance
         run: |
           set -euo pipefail

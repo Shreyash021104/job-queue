@@ -164,7 +164,7 @@ curl -s 'localhost:8090/api/jobs?task=send_welcome_email&status=dead'
 
 How history is recorded: a Postgres trigger on `jobs` writes one row to `job_events` on
 every status change (`enqueued`, `started`, `failed`, `dead`, `retried`, `unblocked`,
-`cancelled`, `succeeded`). Because it lives in the database, every path is covered the
+`cancelled`, `succeeded`), plus a `cancel_requested` row when a running job is asked to stop. Because it lives in the database, every path is covered the
 same way, including jobs you enqueue inside your own transaction (rolled back means no
 history either), crash requeues by the monitor and cron runs. Heartbeats are not
 recorded. Deleting a job deletes its history.
@@ -176,6 +176,75 @@ of disk per successful job** (3 events plus index). If you run near that limit o
 millions of jobs, turn it off without a code change:
 `ALTER DATABASE yourdb SET qforge.history = 'off';` (or per role, or per session).
 Jobs created before you upgrade have no history.
+
+## Cancel jobs and workflows
+
+Enqueued 50,000 emails with the wrong template? A job stuck on a slow API? Cancel it.
+
+| What you cancel | What happens |
+|---|---|
+| A waiting job (pending, delayed, or waiting for its next retry) | Cancelled at once. No worker will ever run it. |
+| A running job | Asked to stop. Its worker sees the request on the next heartbeat (every `HEARTBEAT_SECONDS`, default 2 s) and your task can check for it. |
+| A workflow | Waiting steps are cancelled, running steps are asked to stop, the workflow is marked `cancelled`. |
+| Everything matching a filter | Every waiting stand-alone job with that task and/or queue, in batches that never block workers. |
+
+From the dashboard: a **Cancel** button on each unfinished job (list and detail), **Cancel
+workflow** in the workflow view, and **Cancel waiting…** next to the task and queue filters,
+which shows how many jobs match before it does anything. A running job shows `stopping`
+until its task exits.
+
+![Jobs list with Cancel buttons and a cancelled running job](docs/dashboard-cancel.png)
+
+From the API (admin token):
+
+```bash
+curl -s -X POST localhost:8090/jobs/42/cancel -H 'content-type: application/json' \
+     -d '{"reason":"wrong template"}'        # 200 cancelled, 202 cancel_requested, 409 finished
+curl -s -X POST localhost:8090/workflows/$WF_ID/cancel
+curl -s localhost:8090/jobs/cancel -H 'content-type: application/json' \
+     -d '{"task":"send_newsletter","queue":"emails","dry_run":true}'   # {"matched": 50000}
+curl -s localhost:8090/jobs/cancel -H 'content-type: application/json' \
+     -d '{"task":"send_newsletter","queue":"emails","reason":"wrong template"}'
+```
+
+From your code, also inside your own transaction, so the cancel commits or rolls back
+with your data:
+
+```python
+from app.client import cancel
+
+with psycopg.connect(DATABASE_URL) as conn:
+    conn.execute("DELETE FROM users WHERE id = %s", (user_id,))
+    cancel(conn, reminder_job_id, reason="account deleted")
+```
+
+**Stopping a running task is cooperative.** Python cannot safely kill a thread, so the task
+checks between units of work:
+
+```python
+from app.tasks import task, raise_if_cancelled, cancel_requested, wait_or_cancel
+
+@task("export_report")
+def export_report(payload, job):
+    for page in pages(payload):
+        raise_if_cancelled()          # raises JobCancelled once someone hits Cancel
+        write(page)
+```
+
+The rules, so there are no surprises:
+- If the task raises (`JobCancelled` or any other error) after a cancel was requested, the
+  job ends `cancelled` and is **not retried**.
+- If its worker dies after a cancel was requested, the monitor marks it `cancelled` instead
+  of running it again.
+- If the task ignores the request and returns normally, the work was done, so the job ends
+  `succeeded` (it still shows when the cancel was asked). Oban and River use the same rule.
+- A task that never checks keeps running until it ends on its own.
+- A single workflow step cannot be cancelled alone (the steps after it would wait forever):
+  cancel the workflow. Bulk cancel skips workflow steps and running jobs.
+- A cancelled stand-alone job can be brought back with **Retry**.
+
+In a quick local run (`slow` task, default 2 s heartbeat) a running job went from the
+cancel request to `cancelled` in about 0.7 s.
 
 ## Retention: the database stops growing
 
@@ -336,6 +405,7 @@ What to know:
 | Per-attempt history | yes: `job_events`, every attempt's worker, error, duration | yes: `procrastinate_events` table ([docs](https://procrastinate.readthedocs.io/en/main/howto/advanced/events.html)) | not verified | not verified |
 | Deleting old jobs | automatic, per-status ages, editable from the dashboard | a builtin `remove_old_jobs` task you schedule yourself ([docs](https://procrastinate.readthedocs.io/en/main/howto/production/delete_finished_jobs.html)) | not verified | automatic, with `CompletedJobRetentionPeriod`, `CancelledJobRetentionPeriod` and `DiscardedJobRetentionPeriod` settings |
 | Prometheus metrics | built in: `/metrics`, exact counters, run-time histogram, example alerts | not verified | yes: `collect_metrics`, a FastAPI router or a standalone service ([docs](https://janbjorge.github.io/pgqueuer/integrations/prometheus)) | not verified |
+| Cancel a running job | cooperative: the task checks `cancel_requested()`; waiting jobs, whole workflows and filtered bulk cancel too | cooperative: `cancel_job_by_id(..., abort=True)` and `context.should_abort()` ([docs](https://procrastinate.readthedocs.io/en/main/howto/advanced/cancellation.html)) | not verified | cooperative: `JobCancel`; the job's context is cancelled ([docs](https://pkg.go.dev/github.com/riverqueue/river)) |
 | Dashboard | built in, with job detail and history, dead-letter retry, admin and read-only tokens | not verified | yes (listed in its README) | not verified |
 | Maturity | young, single maintainer | mature | mature | mature |
 
@@ -497,6 +567,11 @@ curl -s localhost:8090/workflows -H 'content-type: application/json' -d '{
     {"step":"test","task":"echo","depends_on":["build"]},
     {"step":"lint","task":"echo","depends_on":["build"]},
     {"step":"deploy","task":"echo","depends_on":["test","lint"]}]}'
+
+# cancel a job, a workflow, or every waiting job of one task
+curl -s -X POST localhost:8090/jobs/42/cancel
+curl -s -X POST localhost:8090/workflows/$WF_ID/cancel
+curl -s localhost:8090/jobs/cancel -H 'content-type: application/json' -d '{"task":"add"}'
 ```
 
 ## What I'd change at 10× scale

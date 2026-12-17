@@ -12,6 +12,17 @@ All notable changes to this project are documented here. The format follows
   age to 0 in the dashboard's Storage & retention panel or with `PUT /retention`.
 
 ### Added
+- **Cancel jobs and workflows.** `POST /jobs/{id}/cancel` cancels a waiting job at once
+  (200) or asks a running one to stop (202); `POST /workflows/{id}/cancel` cancels a whole
+  workflow; `POST /jobs/cancel` cancels every waiting stand-alone job matching a task, queue
+  or schedule, with `dry_run` to count first. Dashboard: Cancel buttons, Cancel workflow,
+  Cancel waiting… (uses the task and queue filters) and a `stopping` tag.
+- Cooperative stop for running tasks: workers learn about a cancel on their next heartbeat;
+  tasks use `app.tasks.cancel_requested()`, `raise_if_cancelled()` or `wait_or_cancel()`.
+  A job that stops after a cancel ends `cancelled` and is never retried, including when its
+  worker dies. `app.client.cancel(conn, job_id)` cancels inside your own transaction.
+- Schema: `jobs.cancel_requested_at`, `jobs.cancel_reason`; history kind `cancel_requested`;
+  workflow status `cancelled` (deleted by retention after the cancelled age).
 - Metrics. `GET /metrics` (read token) serves Prometheus gauges (`qforge_queue_depth`,
   `qforge_oldest_pending_age_seconds`, `qforge_jobs`, `qforge_busy_workers`, schedule and
   storage gauges), counters (`qforge_job_events_total{task,queue,event}`) and a run-time
