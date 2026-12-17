@@ -50,18 +50,22 @@ query 249 to 666 ms with 100,000 to 300,000 jobs inside its window. The two BRIN
 24 KB each at 900,000 history rows. Drain throughput A/B against main (3 rounds each, 2 runs
 per round): medians 971 jobs/s on main vs 991 on this branch, no measurable cost (the run to
 run noise on this sandbox is larger than the gap). Metrics need no extra service or paid API.
+Measured on 2026-12-18 (`scripts/bench_cancel.py 100000`, same sandbox, 3 runs): a bulk cancel of
+100,000 waiting jobs took 4.38 to 4.72 s (about 21,000 to 23,000 jobs/s, batches of 1,000 with SKIP
+LOCKED, so workers are never blocked); the dry-run count took 17 to 44 ms. Cancel adds two nullable
+columns to `jobs` and no extra write per job.
 
-## Executive status (updated 2026-12-17 08:10 IST)
+## Executive status (updated 2026-12-18 00:10 IST)
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | QForge can now page its operator; second fork, second volunteer (#16) | Name decision pending (trademark) |
-| CPO | Task health panel: failure rate, p50/p95, oldest wait per queue | No cancel button for pending jobs; no search by payload |
-| CTO | 132 tests; counters exact under out-of-order commits and retention | A long open transaction anywhere in the cluster stalls counters (gauges stay live) |
-| CISO | `/metrics` needs a read token; no payloads or errors in metrics | No rate limit on failed tokens; no audit log |
-| COO | compose-smoke now runs `promtool check metrics` on a real scrape | No tagged release or publish workflow |
-| CMO | Task health screenshot; comparison row credits PgQueuer's Prometheus support | Nothing posted yet (name first) |
-| CFO | Idle metrics pass 3.5 ms; no measurable throughput cost | No priced monthly cost example yet |
-| GC | No new dependency (text format written by hand). MIT, permissive deps | "QFORGE" pending US trademark application 99717065 [5] |
+| CEO | Users can now stop mistakes: cancel a job, a workflow or a backlog | Name decision pending (trademark) |
+| CPO | Cancel from dashboard, API and user code; queue filter on the jobs list | No search by payload ("the job for user 123") |
+| CTO | 156 tests; workflow status writes guarded; bulk cancel race-tested against live workers | A task that never checks `cancel_requested()` cannot be stopped |
+| CISO | Cancel needs admin; empty bulk filter refused without `all: true` | No rate limit on failed tokens; no audit log of who cancelled |
+| COO | compose-smoke now cancels a running job and a parked backlog on the real stack | No tagged release or publish workflow |
+| CMO | Cancel screenshot; comparison row credits Procrastinate and River | Nothing posted yet (name first) |
+| CFO | Bulk cancel measured: 100,000 jobs in about 4.5 s | No priced monthly cost example yet |
+| GC | No new dependency. Cancel reason is visible to read-only users (documented) | "QFORGE" pending US trademark application 99717065 [5] |
 
 ## Roadmap (prioritized)
 1. [x] Bring your own task modules, plus queue selection for workers [CEO] (2026-12-10)
@@ -80,8 +84,10 @@ run noise on this sandbox is larger than the gap). Metrics need no extra service
 14. [x] LAUNCH.md (drafted 2026-12-15) and good first issues (opened 2026-12-16) [CMO]
 15. [ ] Per-schedule time zones (cron is UTC today) [CPO]
 16. [ ] Per-user tokens with names, last-used time and an audit log of dashboard actions [CISO]
-17. [ ] Cancel a pending or blocked job from the dashboard. Next up [CPO]
+17. [x] Cancel jobs (waiting and running, cooperative), workflows and filtered backlogs, from dashboard, API and user code [CPO] (2026-12-18)
 18. [ ] Claim latency (time from due to started) as a histogram, and a Grafana dashboard JSON [CTO]
+19. [ ] Search jobs by payload (JSON path or text) in the API and dashboard. Next up [CMO/CPO]
+20. [ ] Async (`async def`) tasks get real cancellation via `asyncio.CancelledError` [CTO]
 
 ## Launch readiness checklist (7 of 13 done)
 - [x] LICENSE present (MIT) [GC]
@@ -108,7 +114,7 @@ run noise on this sandbox is larger than the gap). Metrics need no extra service
 2. **Required checks.** Consider adding `compose-smoke` and `pip-audit` to the required status checks.
 3. **Publishing.** PyPI and/or GHCR. This needs your accounts and secrets.
 4. **First outside contributor.** gaurav-d03 opened PR #17 (good first issue #14), which you merged. A thank-you from you, and pointing them at #15 or #16, would help keep them.
-5. **Dependabot PRs #2 to #10 and #19** are open (#19 moves the Docker image to python 3.15-slim). fastapi 0.140 to 0.167 and websockets 16 to 17 are big jumps; they are not ours to merge.
+5. **Dependabot PRs #3 to #10 and #19** are open (#19 moves the Docker image to python 3.15-slim). fastapi 0.140 to 0.167 and websockets 16 to 17 are big jumps; they are not ours to merge.
 6. **Launch posts.** LAUNCH.md has drafts. Rewrite and post them yourself, after the name decision.
 
 ## Sources
@@ -138,7 +144,13 @@ run noise on this sandbox is larger than the gap). Metrics need no extra service
 24. PgQueuer Prometheus integration: https://janbjorge.github.io/pgqueuer/integrations/prometheus
 25. PromEx Oban plugin (queue sizes polled, default every 5 s): https://prom-ex.hexdocs.pm/PromEx.Plugins.Oban.html
 26. Netdata Celery collector (scrapes a separate Celery exporter): https://learn.netdata.cloud/docs/data-collection/task-queues/celery
+27. Procrastinate, cancel a job (`cancel_job_by_id`, `abort=True`, `should_abort()`): https://procrastinate.readthedocs.io/en/main/howto/advanced/cancellation.html
+28. Oban `cancel_job` / `cancel_all_jobs` (completed-anyway stays `completed`): https://oban.hexdocs.pm/Oban.html
+29. BullMQ, cancelling jobs (`AbortSignal`): https://docs.bullmq.io/guide/workers/cancelling-jobs
+30. River `JobCancel`, `Client.JobCancel`, `JobCancelTx`: https://pkg.go.dev/github.com/riverqueue/river@v0.14.0
 
+Not verified (2026-12-18): River's running-job cancel behaviour (read from a summary of its
+package page, not line by line); whether PgQueuer can cancel jobs (its docs were not read).
 Not verified (2026-12-17): the exact metric names PgQueuer and PromEx expose (not listed on
 the pages read).
 Not verified (2026-12-16): River's default retention values (read only from a summary of
@@ -179,3 +191,7 @@ Not verified (2026-12-15): whether pg-boss's or PgQueuer's dashboards have built
   Prometheus with counters that stay exact under retention and out-of-order commits, a
   run-time histogram, example alert rules, and a dashboard Task health panel (CPO joined).
   Cancel a pending job is next. Minutes: [meetings/2026-12-17-0810.md](meetings/2026-12-17-0810.md)
+- **2026-12-18 00:10 IST**: Seventh meeting. Shipped cancellation (CPO): waiting jobs cancelled
+  at once, running jobs stopped cooperatively and never retried, workflow cancel, batched bulk
+  cancel by task/queue with a dry-run count, transactional `cancel(conn, id)`, dashboard buttons;
+  bundled a workflow-status guard (CTO). Payload search is next. Minutes: [meetings/2026-12-18-0010.md](meetings/2026-12-18-0010.md)

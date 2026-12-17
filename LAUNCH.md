@@ -12,7 +12,7 @@ COMPANY.md). Decide the name before a public launch.
 ## Raw facts (all verified by running the code; dates in COMPANY.md)
 
 - Postgres is the only dependency. Claiming uses `SELECT ... FOR UPDATE SKIP LOCKED`.
-- 95 automated tests run against a real Postgres 16 in CI on every PR.
+- 156 automated tests run against a real Postgres 16 in CI on every PR (2026-12-18).
 - One worker process, 4 threads: 2,000 trivial jobs drained at about 900 jobs/s on a
   2-vCPU sandbox with local Postgres 16 (2026-12-14). Pickup latency for idle workers:
   p50 1.9 ms with LISTEN/NOTIFY, 269 ms with polling only (`scripts/bench_latency.py`).
@@ -20,6 +20,9 @@ COMPANY.md). Decide the name before a public launch.
   from overwriting the job's new owner.
 - DAG workflows (`depends_on`), cron schedules that never fire twice with several
   schedulers, dead-letter retry from the dashboard.
+- Cancel a waiting job, a running job (cooperative: the task checks `cancel_requested()`,
+  and a cancelled job is never retried), a whole workflow, or every waiting job of one task.
+  Bulk cancel of 100,000 waiting jobs took about 4.5 s on the 2-vCPU sandbox (2026-12-18).
 - Admin and read-only API tokens; the API refuses to run without a token on a public
   interface.
 - Limitations to admit: young, single maintainer, not on PyPI yet, cron is UTC only,
