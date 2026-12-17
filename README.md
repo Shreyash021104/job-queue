@@ -3,7 +3,7 @@
 A from-scratch background job system — a mini Celery/Sidekiq — built on Postgres:
 concurrent-safe job claiming, retries with exponential backoff, dead-letter handling,
 **heartbeat-based recovery of crashed workers**, **recurring cron jobs**, instant pickup
-via `LISTEN/NOTIFY`, and multi-step **DAG workflows** — all visible on a live dashboard.
+via `LISTEN/NOTIFY`, multi-step **DAG workflows** and **Prometheus metrics** — all visible on a live dashboard.
 
 <p align="center">
   <img src="docs/demo.gif" alt="Jobs being claimed and processed by a worker pool, retries and dead-lettering, a DAG workflow completing, and a killed worker's job auto-requeued" width="100%" />
@@ -216,6 +216,66 @@ Measured with `python scripts/bench_retention.py 100000` (2-vCPU sandbox, local 
 reuses the freed space for new jobs after autovacuum. Run `VACUUM FULL jobs, job_events`
 in a quiet window if you need the disk back.
 
+## Metrics: Prometheus and the Task health panel
+
+The dashboard's **Task health** panel answers "is anything wrong right now?" without
+leaving the page: for each task and queue over the last 15 minutes to 24 hours it shows
+runs, successes, failed attempts, dead jobs, the failure rate, p50/p95/max run time and
+the last failure, plus each queue's backlog and **how long the oldest due job has been
+waiting**. Click a task to filter the jobs list to it.
+
+<p align="center">
+  <img src="docs/dashboard-task-health.png" alt="Task health panel: the reports queue has 12 due jobs, oldest waiting 55s; send_welcome_email 18% failure rate with 4 dead; fail_always 100%; flaky 67%; sleep p50 401 ms p95 1.20 s" width="100%" />
+  <br>
+  <em>Real run: 160 jobs through one worker. No worker listens on <code>reports</code>, so its backlog ages.</em>
+</p>
+
+For alerting, `GET /metrics` serves the Prometheus text format. It needs a token like
+every other endpoint, so give Prometheus a **read-only** one:
+
+```yaml
+scrape_configs:
+  - job_name: qforge
+    authorization: {type: Bearer, credentials_file: /etc/prometheus/qforge_read_token}
+    static_configs: [{targets: ["qforge-api:8090"]}]
+```
+
+| Metric | Type | Labels | Use it for |
+|---|---|---|---|
+| `qforge_oldest_pending_age_seconds` | gauge | queue | the alert that matters most: workers down or too few |
+| `qforge_queue_depth` | gauge | queue | due jobs waiting for a worker |
+| `qforge_jobs` | gauge | queue, status | jobs in each status |
+| `qforge_busy_workers` | gauge | | worker threads running a job |
+| `qforge_job_events_total` | counter | task, queue, event | throughput, retries, dead letters (`event="dead"`) |
+| `qforge_job_run_duration_seconds` | histogram | task, queue | p50/p95 run time with `histogram_quantile` |
+| `qforge_schedule_skipped_runs_total`, `qforge_schedule_last_run_timestamp_seconds`, `qforge_schedule_enabled` | counter, gauge | schedule | cron runs that did not happen |
+| `qforge_retention_deleted_jobs_total`, `qforge_table_size_bytes` | counter, gauge | table | disk use |
+| `qforge_metrics_last_aggregation_timestamp_seconds` | gauge | | the counters themselves are fresh |
+
+Ready-made [scrape config](examples/prometheus/prometheus.yml) and
+[alert rules](examples/prometheus/qforge-alerts.yml) (jobs waiting over 5 minutes, any
+dead letter, failure rate over 20%, slow p95, stale counters).
+
+How it works, and why it is not just `count(*)`:
+
+- **Gauges are read live from Postgres** on each scrape, so every API instance gives the
+  same answer and there is no per-process state to lose on restart.
+- **Counters must never go down**, or Prometheus treats the drop as a restart and
+  `rate()` lies. Counting history rows would break the day retention deletes them. So the
+  monitor (every `METRICS_INTERVAL_SECONDS`, default 5) and every scrape fold *new* history
+  rows into running-total tables (`job_counters`, `job_runtime`) that retention never touches.
+- **"New" is decided by transaction, not by row id.** Ids are assigned at insert, not at
+  commit, so a slow transaction can make row 10 visible after row 11 and an "id greater
+  than last seen" watermark would skip it forever. Each history row stores the id of the
+  transaction that wrote it, and a pass counts only transactions older than the oldest one
+  still running (`pg_snapshot_xmin`). Those have all finished, so every row is counted
+  exactly once. Two aggregators never double count: the watermark row is taken with
+  `FOR UPDATE SKIP LOCKED`, and the loser skips its pass.
+- Limits: counters need job history on (the default). A transaction left open anywhere in
+  the Postgres cluster holds the counters back until it ends (gauges stay live); alert on
+  `qforge_metrics_last_aggregation_timestamp_seconds`. History written before this
+  version is not counted. Labels are task and queue names, so keep those to a bounded set.
+
 ## Securing the API (tokens, read-only dashboard)
 
 Out of the box the API runs in **open mode** on `127.0.0.1`, so the quick start needs no
@@ -275,6 +335,7 @@ What to know:
 | DAG workflows built in | yes | not in the docs we read | not in the docs we read | not verified |
 | Per-attempt history | yes: `job_events`, every attempt's worker, error, duration | yes: `procrastinate_events` table ([docs](https://procrastinate.readthedocs.io/en/main/howto/advanced/events.html)) | not verified | not verified |
 | Deleting old jobs | automatic, per-status ages, editable from the dashboard | a builtin `remove_old_jobs` task you schedule yourself ([docs](https://procrastinate.readthedocs.io/en/main/howto/production/delete_finished_jobs.html)) | not verified | automatic, with `CompletedJobRetentionPeriod`, `CancelledJobRetentionPeriod` and `DiscardedJobRetentionPeriod` settings |
+| Prometheus metrics | built in: `/metrics`, exact counters, run-time histogram, example alerts | not verified | yes: `collect_metrics`, a FastAPI router or a standalone service ([docs](https://janbjorge.github.io/pgqueuer/integrations/prometheus)) | not verified |
 | Dashboard | built in, with job detail and history, dead-letter retry, admin and read-only tokens | not verified | yes (listed in its README) | not verified |
 | Maturity | young, single maintainer | mature | mature | mature |
 
@@ -446,8 +507,8 @@ curl -s localhost:8090/workflows -H 'content-type: application/json' -d '{
   deletes (retention by age is done: finished jobs are purged in batches).
 - ~~A scheduler for cron-style recurring jobs~~ (done: `schedules` table, fired by the
   monitor). Next: per-schedule time zones.
-- **Prometheus metrics** (claim latency, queue depth, retry rate) and alerting on dead-letter
-  growth — pair it with the observability pipeline (Project 6).
+- ~~**Prometheus metrics** and alerting on dead-letter growth~~ (done: `/metrics` with
+  exact counters, a run-time histogram and example alert rules). Next: claim latency.
 - **Priority-fairness** guards so a flood of high-priority jobs can't starve a queue.
 
 ## Security

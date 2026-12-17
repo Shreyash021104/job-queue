@@ -1,0 +1,45 @@
+# Example alert rules for QForge. Tune the thresholds to your workload.
+groups:
+  - name: qforge
+    rules:
+      - alert: QForgeJobsWaitingTooLong
+        # Workers are down, stuck, or too few for the load.
+        expr: max by (queue) (qforge_oldest_pending_age_seconds) > 300
+        for: 5m
+        labels: {severity: page}
+        annotations:
+          summary: "Queue {{ $labels.queue }}: oldest due job has waited {{ $value | humanizeDuration }}"
+
+      - alert: QForgeDeadLetters
+        # Jobs that used up every retry. Each one needs a look (and maybe Retry).
+        expr: sum by (task) (increase(qforge_job_events_total{event="dead"}[15m])) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $value }} {{ $labels.task }} job(s) dead-lettered in 15 minutes"
+
+      - alert: QForgeHighFailureRate
+        expr: |
+          sum by (task) (rate(qforge_job_events_total{event=~"failed|dead"}[10m]))
+            / sum by (task) (rate(qforge_job_events_total{event=~"succeeded|failed|dead"}[10m]))
+            > 0.2
+        for: 10m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.task }}: {{ $value | humanizePercentage }} of runs failing"
+
+      - alert: QForgeSlowRuns
+        expr: |
+          histogram_quantile(0.95, sum by (task, le) (rate(qforge_job_run_duration_seconds_bucket[10m])))
+            > 60
+        for: 15m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.task }}: p95 run time {{ $value | humanizeDuration }}"
+
+      - alert: QForgeMetricsStale
+        # The monitor is down or a long transaction is holding the counters back.
+        expr: time() - qforge_metrics_last_aggregation_timestamp_seconds > 300
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "QForge counters not updated for {{ $value | humanizeDuration }}"

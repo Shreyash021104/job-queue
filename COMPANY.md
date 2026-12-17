@@ -43,18 +43,25 @@ row plus indexes takes about 650 bytes and its 3 history rows about 490 bytes, a
 deleted 100,000 jobs plus 300,000 history rows in 1.10 s. So at 100,000 jobs a day with
 7-day retention, the two tables level off around 0.8 GB (about 700,000 jobs) instead of
 growing about 110 MB a day forever. Not yet priced against a managed Postgres plan.
+Measured on 2026-12-17 (`scripts/bench_metrics.py 100000`, same sandbox, 3 runs): folding
+300,000 new history rows into the Prometheus counters took 364 to 566 ms, an idle pass 3.2 to
+3.8 ms (the monitor runs one every 5 s), rendering `/metrics` 29 to 53 ms, and the Task health
+query 249 to 666 ms with 100,000 to 300,000 jobs inside its window. The two BRIN indexes are
+24 KB each at 900,000 history rows. Drain throughput A/B against main (3 rounds each, 2 runs
+per round): medians 971 jobs/s on main vs 991 on this branch, no measurable cost (the run to
+run noise on this sandbox is larger than the gap). Metrics need no extra service or paid API.
 
-## Executive status (updated 2026-12-16 16:10 IST)
+## Executive status (updated 2026-12-17 08:10 IST)
 | Seat | Status | Top risk |
 |---|---|---|
-| CEO | First outside contributor (PR #17); storage now bounded by default | Name decision pending (trademark) |
-| CPO | Storage & retention panel: sizes, ready-to-delete count, Clean up now | No cancel button for pending jobs; no search by payload |
-| CTO | 121 tests; purge never deletes steps of a running workflow | No metrics endpoint; cron UTC only |
-| CISO | Payloads and errors now expire (7/30 days); SECURITY.md updated | No rate limit on failed tokens; no audit log |
-| COO | compose-smoke ages a real job and purges it | No tagged release or publish workflow |
-| CMO | Retention screenshot and a cleanup comparison row in README | Nothing posted yet (name first) |
-| CFO | Purge measured: 100,000 jobs in 1.1 s; tables level off near 0.8 GB at 100k jobs/day | No priced monthly cost example yet |
-| GC | No new dependency. MIT, permissive deps | "QFORGE" pending US trademark application 99717065 [5] |
+| CEO | QForge can now page its operator; second fork, second volunteer (#16) | Name decision pending (trademark) |
+| CPO | Task health panel: failure rate, p50/p95, oldest wait per queue | No cancel button for pending jobs; no search by payload |
+| CTO | 132 tests; counters exact under out-of-order commits and retention | A long open transaction anywhere in the cluster stalls counters (gauges stay live) |
+| CISO | `/metrics` needs a read token; no payloads or errors in metrics | No rate limit on failed tokens; no audit log |
+| COO | compose-smoke now runs `promtool check metrics` on a real scrape | No tagged release or publish workflow |
+| CMO | Task health screenshot; comparison row credits PgQueuer's Prometheus support | Nothing posted yet (name first) |
+| CFO | Idle metrics pass 3.5 ms; no measurable throughput cost | No priced monthly cost example yet |
+| GC | No new dependency (text format written by hand). MIT, permissive deps | "QFORGE" pending US trademark application 99717065 [5] |
 
 ## Roadmap (prioritized)
 1. [x] Bring your own task modules, plus queue selection for workers [CEO] (2026-12-10)
@@ -66,14 +73,15 @@ growing about 110 MB a day forever. Not yet priced against a managed Postgres pl
 7. [ ] Pip-installable package with a `qforge`-style CLI (after the naming decision) [COO]
 8. [x] API auth (admin and read-only tokens) and a read-only dashboard mode [CISO] (2026-12-15)
 9. [x] Job detail page: payload, result, attempt history; workflow DAG view [CPO] (2026-12-16)
-10. [ ] Prometheus metrics endpoint (queue depth, claim latency, dead-letter rate). Next up [CTO]
+10. [x] Prometheus metrics endpoint and dashboard Task health panel, with alert rules [CTO] (2026-12-17)
 11. [x] Retention: delete finished jobs (and their history) after N days, dashboard panel [CFO/CTO] (2026-12-16)
 12. [ ] Async (`async def`) task support [CTO]
 13. [ ] Semver release, CHANGELOG, container publish workflow [COO]
 14. [x] LAUNCH.md (drafted 2026-12-15) and good first issues (opened 2026-12-16) [CMO]
 15. [ ] Per-schedule time zones (cron is UTC today) [CPO]
 16. [ ] Per-user tokens with names, last-used time and an audit log of dashboard actions [CISO]
-17. [ ] Cancel a pending or blocked job from the dashboard [CPO]
+17. [ ] Cancel a pending or blocked job from the dashboard. Next up [CPO]
+18. [ ] Claim latency (time from due to started) as a histogram, and a Grafana dashboard JSON [CTO]
 
 ## Launch readiness checklist (7 of 13 done)
 - [x] LICENSE present (MIT) [GC]
@@ -86,11 +94,13 @@ growing about 110 MB a day forever. Not yet priced against a managed Postgres pl
 - [x] CONTRIBUTING.md, CODE_OF_CONDUCT.md (2026-12-16), issue/PR templates (2026-12-14), 3 good first issues opened 2026-12-16 [COO/CMO]
 - [ ] Semver tagged release with CHANGELOG.md. CHANGELOG.md exists; no tag yet [COO]
 - [ ] Package or container publishing workflow, with steps for Shreyash [COO]
-- [ ] Cost and business model section with measured numbers. Throughput, history and retention measured above (steady-state disk example added 2026-12-16); needs a priced monthly example [CFO]
+- [ ] Cost and business model section with measured numbers. Throughput, history, retention and metrics cost measured above (metrics added 2026-12-17); needs a priced monthly example [CFO]
 - [ ] Repo description, homepage and topics via the REST API. Description and topics set; no homepage [CMO]
 - [x] LAUNCH.md drafted per the social post rules (2026-12-15; drafts only, Shreyash posts) [CMO]
 
 ## Open decisions for Shreyash
+0. **Issue #16 volunteer.** 8Ashwinee asked to take the Django recipe and you said yes on
+   2026-12-16. A pointer to `examples/signup_app.py` and `app/client.py` would help them start.
 1. **Name.** "QFORGE" is a pending US trademark application (serial 99717065, filed
    2026-03-22 by an individual, classes 009/035/041/042, quantum computing and LLM
    software) [5]. Keep QForge or rename? Until you decide, no `qforge` package
@@ -98,7 +108,7 @@ growing about 110 MB a day forever. Not yet priced against a managed Postgres pl
 2. **Required checks.** Consider adding `compose-smoke` and `pip-audit` to the required status checks.
 3. **Publishing.** PyPI and/or GHCR. This needs your accounts and secrets.
 4. **First outside contributor.** gaurav-d03 opened PR #17 (good first issue #14), which you merged. A thank-you from you, and pointing them at #15 or #16, would help keep them.
-5. **Dependabot PRs #2 to #10** are open. fastapi 0.140 to 0.167 and websockets 16 to 17 are big jumps; they are not ours to merge.
+5. **Dependabot PRs #2 to #10 and #19** are open (#19 moves the Docker image to python 3.15-slim). fastapi 0.140 to 0.167 and websockets 16 to 17 are big jumps; they are not ours to merge.
 6. **Launch posts.** LAUNCH.md has drafts. Rewrite and post them yourself, after the name decision.
 
 ## Sources
@@ -125,7 +135,12 @@ growing about 110 MB a day forever. Not yet priced against a managed Postgres pl
 21. Oban Pruner (deletes completed, cancelled, discarded jobs by age; `max_age` default 60s, `limit` 10,000): https://oban.hexdocs.pm/Oban.Pruner.html
 22. Procrastinate, delete finished jobs (`remove_old_jobs`, `delete_jobs`): https://procrastinate.readthedocs.io/en/main/howto/production/delete_finished_jobs.html
 23. River `Config` retention periods: https://pkg.go.dev/github.com/riverqueue/river
+24. PgQueuer Prometheus integration: https://janbjorge.github.io/pgqueuer/integrations/prometheus
+25. PromEx Oban plugin (queue sizes polled, default every 5 s): https://prom-ex.hexdocs.pm/PromEx.Plugins.Oban.html
+26. Netdata Celery collector (scrapes a separate Celery exporter): https://learn.netdata.cloud/docs/data-collection/task-queues/celery
 
+Not verified (2026-12-17): the exact metric names PgQueuer and PromEx expose (not listed on
+the pages read).
 Not verified (2026-12-16): River's default retention values (read only from a summary of
 its package page); PgQueuer's cleanup options.
 Not verified: whether Procrastinate or River ship a built-in dashboard or DAG workflows
@@ -160,3 +175,7 @@ Not verified (2026-12-15): whether pg-boss's or PgQueuer's dashboards have built
   whole and finished, API and a dashboard Storage & retention panel. CTO switched from metrics
   after confirming a hand-written delete breaks running workflows. Metrics are next.
   Minutes: [meetings/2026-12-16-1610.md](meetings/2026-12-16-1610.md)
+- **2026-12-17 08:10 IST**: Sixth meeting. Shipped metrics (CTO): `GET /metrics` for
+  Prometheus with counters that stay exact under retention and out-of-order commits, a
+  run-time histogram, example alert rules, and a dashboard Task health panel (CPO joined).
+  Cancel a pending job is next. Minutes: [meetings/2026-12-17-0810.md](meetings/2026-12-17-0810.md)

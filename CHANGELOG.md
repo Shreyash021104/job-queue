@@ -12,6 +12,18 @@ All notable changes to this project are documented here. The format follows
   age to 0 in the dashboard's Storage & retention panel or with `PUT /retention`.
 
 ### Added
+- Metrics. `GET /metrics` (read token) serves Prometheus gauges (`qforge_queue_depth`,
+  `qforge_oldest_pending_age_seconds`, `qforge_jobs`, `qforge_busy_workers`, schedule and
+  storage gauges), counters (`qforge_job_events_total{task,queue,event}`) and a run-time
+  histogram (`qforge_job_run_duration_seconds`). Counters live in `job_counters` and
+  `job_runtime`, filled from job history by the monitor (`METRICS_INTERVAL_SECONDS`, default
+  5) and by each scrape, and counted exactly once using a transaction-id watermark, so
+  they never go down when retention deletes jobs.
+- Dashboard **Task health** panel and `GET /api/metrics/tasks?minutes=60`: per task and
+  queue, runs, failed attempts, dead, failure rate, p50/p95/max run time, last failure, and
+  each queue's backlog with the oldest wait.
+- `examples/prometheus/`: a scrape config and five alert rules.
+- Schema: `job_events.txid` (no table rewrite on upgrade) and two BRIN indexes.
 - Retention: a `retention_policy` row (ages per status in hours, on/off switch, last run
   and total deleted), a batched purge in the monitor (`RETENTION_INTERVAL_SECONDS`,
   `RETENTION_BATCH_SIZE`), `GET /api/retention`, `PUT /retention`, `POST /retention/run`,

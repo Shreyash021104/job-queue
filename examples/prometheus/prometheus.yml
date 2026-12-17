@@ -1,0 +1,16 @@
+# Scrape QForge's /metrics. Any API instance gives the same numbers (they are read
+# from Postgres), so scrape one of them. Use a READ-ONLY token (API_READ_TOKEN).
+global:
+  scrape_interval: 15s
+
+rule_files:
+  - qforge-alerts.yml
+
+scrape_configs:
+  - job_name: qforge
+    metrics_path: /metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/qforge_read_token   # file holding the token
+    static_configs:
+      - targets: ["qforge-api:8090"]

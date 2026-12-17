@@ -36,6 +36,10 @@ should get an acknowledgement within 7 days.
   cancelled) or 30 days (dead). Shorten these in the dashboard or with
   `PUT /retention` if payloads hold personal data. Deleted rows can remain in
   Postgres files until autovacuum reuses the space, and in your backups.
+- **`/metrics` needs a token** like every other endpoint; give Prometheus a
+  read-only one. Metrics carry task, queue and schedule names and counts, never
+  payloads, results or error text. The `job_counters` and `job_runtime` totals
+  are not deleted by retention, but they hold only those names and numbers.
 - **Task modules are imported code.** `--tasks` / `TASK_MODULES` runs whatever
   module you name, with the worker's privileges. Only point it at your own code.
 - The Postgres password in `docker-compose.yml` is for local demos only.
