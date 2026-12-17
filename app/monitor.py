@@ -5,8 +5,9 @@ a job stuck in 'running' forever.
 
 It also runs the cron scheduler: once a second it turns due schedules into jobs,
 and retention: every RETENTION_INTERVAL_SECONDS it deletes finished jobs older than
-the retention policy. Running two monitors is safe; see Store.tick_schedules and
-Store.purge."""
+the retention policy, and metrics: every METRICS_INTERVAL_SECONDS it folds new job
+history into the Prometheus counters. Running two monitors is safe; see
+Store.tick_schedules, Store.purge and Store.aggregate_metrics."""
 from __future__ import annotations
 
 import signal
@@ -45,6 +46,7 @@ def run() -> None:
           f"cron scheduler on; retention every {cfg.retention_interval_seconds:g}s", flush=True)
     tick = 0
     next_purge = time.monotonic() + 5   # let workers and the API start first
+    next_metrics = time.monotonic()
     while running:
         if tick % 3 == 0:
             try:
@@ -67,6 +69,12 @@ def run() -> None:
                 purge_once(store)
             except Exception as e:  # noqa: BLE001
                 print(f"retention error: {e}", flush=True)
+        if cfg.metrics_interval_seconds > 0 and time.monotonic() >= next_metrics:
+            next_metrics = time.monotonic() + cfg.metrics_interval_seconds
+            try:
+                store.aggregate_metrics()
+            except Exception as e:  # noqa: BLE001
+                print(f"metrics error: {e}", flush=True)
         tick += 1
         time.sleep(1)
     store.close()

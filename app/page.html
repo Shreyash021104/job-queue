@@ -86,6 +86,12 @@
   .ret button { cursor:pointer; } .ret button.save { color:var(--green); }
   .stats3 { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
   .stats3 .card .v { font-size:18px; }
+  .health-q { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
+  .health-q .qc { background:#0b0e14; border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:12px; }
+  .health-q .qc.warn { border-color:var(--amber); } .health-q .qc.bad { border-color:var(--red); }
+  td.num { text-align:right; font-family:ui-monospace,monospace; white-space:nowrap; } th.num { text-align:right; }
+  .rate-ok{color:var(--green);} .rate-warn{color:var(--amber);} .rate-bad{color:var(--red);}
+  a.tl { color:var(--fg); text-decoration:none; border-bottom:1px dotted var(--muted); cursor:pointer; }
   @media (max-width:800px){ .cards{grid-template-columns:repeat(3,1fr);} .stats3{grid-template-columns:repeat(2,1fr);} .wrap{padding:16px;} }
 </style>
 </head>
@@ -145,6 +151,26 @@
       <table>
         <thead><tr><th>#</th><th>Task</th><th>Queue</th><th>Prio</th><th>Status</th><th>Attempts</th><th>Retries</th><th>Workflow</th><th>Last error</th><th></th></tr></thead>
         <tbody id="rows"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<div class="wrap" style="padding-top:0">
+  <div class="panel" id="health">
+    <h2><span>Task health</span> <span class="muted grow" style="text-transform:none; font-weight:400;">· from job history · click a task to filter the jobs list · Prometheus: <code>GET /metrics</code></span>
+      <label class="muted" style="text-transform:none;font-weight:400" for="h-window">Last</label>
+      <select id="h-window" aria-label="Task health time window">
+        <option value="15">15 min</option><option value="60" selected>1 hour</option>
+        <option value="360">6 hours</option><option value="1440">24 hours</option>
+      </select></h2>
+    <div class="health-q" id="h-queues"></div>
+    <div class="tablewrap" style="max-height:340px">
+      <table>
+        <thead><tr><th>Task</th><th>Queue</th><th class="num">Enqueued</th><th class="num">Runs</th><th class="num">Succeeded</th>
+          <th class="num" title="Attempts that failed and will be retried">Failed</th><th class="num">Dead</th>
+          <th class="num" title="Failed attempts and dead runs, out of all finished runs">Failure rate</th>
+          <th class="num">p50</th><th class="num">p95</th><th class="num">Max</th><th>Last failure</th></tr></thead>
+        <tbody id="h-rows"></tbody>
       </table>
     </div>
   </div>
@@ -458,6 +484,36 @@ $("ret-run").addEventListener("click", async () => {
   if (r.ok) fillRetention(out, false);
   refresh().catch(() => {});
 });
+// ── Task health: per-task outcomes and run times over a window, plus each queue's
+// backlog right now. The same numbers Prometheus scrapes from /metrics, as a table.
+const secs = (s) => s < 60 ? Math.round(s) + "s" : s < 3600 ? Math.round(s / 60) + "m" : (s / 3600).toFixed(1) + "h";
+async function refreshHealth() {
+  const r = await api("/api/metrics/tasks?minutes=" + $("h-window").value); if (!r.ok) return;
+  const h = await r.json();
+  $("h-queues").innerHTML = h.queues.map(q => {
+    const cls = q.oldest_due_seconds > 300 ? "bad" : q.oldest_due_seconds > 30 ? "warn" : "";
+    return `<div class="qc ${cls}" title="due now / scheduled later / running · oldest due job has waited ${secs(q.oldest_due_seconds)}">
+      <span class="mono">${esc(q.queue)}</span> · <b>${q.due}</b> due · ${q.running} running${q.later ? ` · ${q.later} later` : ""}${q.due ? ` · oldest waiting <b>${secs(q.oldest_due_seconds)}</b>` : ""}</div>`;
+  }).join("") || '<span class="muted" style="font-size:12px">No jobs waiting or running.</span>';
+  $("h-rows").innerHTML = h.tasks.map(t => {
+    const fr = t.failure_rate, rc = fr == null ? "muted" : fr >= 0.2 ? "rate-bad" : fr > 0 ? "rate-warn" : "rate-ok";
+    return `<tr>
+      <td class="mono"><a class="tl" data-task="${esc(t.task)}" title="Show ${esc(t.task)} jobs">${esc(t.task)}</a></td>
+      <td class="muted">${esc(t.queue)}</td>
+      <td class="num">${t.enqueued}</td><td class="num">${t.started}</td>
+      <td class="num">${t.succeeded}</td><td class="num">${t.failed}</td>
+      <td class="num">${t.dead ? `<span class="rate-bad">${t.dead}</span>` : 0}</td>
+      <td class="num ${rc}">${fr == null ? "–" : (fr * 100).toFixed(fr < 0.1 && fr > 0 ? 1 : 0) + "%"}</td>
+      <td class="num">${took(t.p50_ms) || "–"}</td><td class="num">${took(t.p95_ms) || "–"}</td><td class="num">${took(t.max_ms) || "–"}</td>
+      <td>${t.last_failure_at ? when(t.last_failure_at) : '<span class="muted">none</span>'}</td></tr>`;
+  }).join("") || `<tr><td colspan="12" class="muted" style="text-align:center;padding:16px">No job activity in this window.</td></tr>`;
+}
+$("h-window").addEventListener("change", () => refreshHealth().catch(() => {}));
+$("h-rows").addEventListener("click", (e) => {
+  const a = e.target.closest("a.tl"); if (!a) return;
+  $("f-task").value = a.dataset.task; $("f-status").value = "";
+  refresh().catch(() => {}); $("f-task").scrollIntoView({ behavior: "smooth", block: "center" });
+});
 $("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   setToken($("login-token").value.trim()); $("login-token").value = "";
@@ -465,7 +521,7 @@ $("login-form").addEventListener("submit", async (e) => {
 });
 $("signout").addEventListener("click", () => showLogin("Signed out."));
 async function start() {
-  const me = await whoami(); await refresh(); await refreshSchedules(); await refreshRetention(true);
+  const me = await whoami(); await refresh(); await refreshSchedules(); await refreshRetention(true); await refreshHealth();
   [...$("ret-form").querySelectorAll("input")].forEach(i => i.disabled = me.role !== "admin");
   routeFromHash();
 }
@@ -473,6 +529,7 @@ start().catch(() => {});
 setInterval(() => { if (signedIn) refresh().catch(() => {}); }, 1000);
 setInterval(() => { if (signedIn) refreshSchedules().catch(() => {}); }, 2000);
 setInterval(() => { if (signedIn) refreshRetention(false).catch(() => {}); }, 5000);
+setInterval(() => { if (signedIn) refreshHealth().catch(() => {}); }, 10000);
 setInterval(() => { if (signedIn && openJob != null) renderDetail(openJob).catch(() => {}); }, 2000);
 </script>
 </body>

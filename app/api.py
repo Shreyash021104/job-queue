@@ -18,13 +18,14 @@ from typing import Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Query
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from .auth import Auth, Role
 from .config import cfg
 from .db import MAX_RETENTION_HOURS, Store
+from .metrics import MAX_WINDOW_MINUTES
 
 log = logging.getLogger("qforge.api")
 
@@ -325,3 +326,22 @@ async def run_retention(_: Role = Admin):
     """Purge now with the current policy (even when automatic cleanup is off).
     Bounded per call; call again if `jobs` equals a full batch."""
     return {"deleted": _store.purge(), **jsonable_encoder(_retention_view())}
+
+
+# ── Metrics ───────────────────────────────────────────────────────────────
+@app.get("/metrics", response_class=PlainTextResponse)
+def prometheus_metrics(_: Role = Read):
+    """Prometheus text format. Point Prometheus at this with a read-only token
+    (`authorization: {credentials: ...}` in the scrape config). Gauges are read live
+    from the jobs table; counters and the run-time histogram come from job history
+    and never go down, even when retention deletes old jobs. See app/metrics.py."""
+    return PlainTextResponse(_store.render_metrics(),
+                             media_type="text/plain; version=0.0.4; charset=utf-8")
+
+
+@app.get("/api/metrics/tasks")
+def task_health(minutes: int = Query(60, ge=1, le=MAX_WINDOW_MINUTES), _: Role = Read):
+    """Per task and queue over the last `minutes`: enqueued, started, succeeded,
+    failed attempts, dead, failure rate, p50/p95/max run time, last failure; plus
+    each queue's backlog right now (due, scheduled later, running, oldest wait)."""
+    return jsonable_encoder(_store.task_health(minutes))

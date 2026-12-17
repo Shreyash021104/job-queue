@@ -17,6 +17,7 @@ from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from .cron import CronError, parse as parse_cron
+from .metrics import METRICS_SCHEMA, MetricsMixin
 
 # Job lifecycle:
 #   pending   → claimable now (scheduled_at <= now)
@@ -383,7 +384,7 @@ class RetentionMixin:
         return out
 
 
-class Store(RetentionMixin):
+class Store(RetentionMixin, MetricsMixin):
     def __init__(self, database_url: str):
         conninfo = database_url.replace("postgres://", "postgresql://", 1)
         self.pool = ConnectionPool(conninfo, min_size=1, max_size=12, open=True,
@@ -394,7 +395,7 @@ class Store(RetentionMixin):
 
     def migrate(self) -> None:
         with self.pool.connection() as conn:
-            conn.execute(SCHEMA)
+            conn.execute(SCHEMA + METRICS_SCHEMA)
 
     # ── Enqueue ────────────────────────────────────────────────────────────
     def enqueue(self, task: str, payload: dict | None = None, *, queue: str = "default",

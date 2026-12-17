@@ -43,6 +43,11 @@ class Config:
     retention_interval_seconds: float = float(os.getenv("RETENTION_INTERVAL_SECONDS", "60"))
     retention_batch_size: int = int(os.getenv("RETENTION_BATCH_SIZE", "1000"))
 
+    # Metrics (runs inside the monitor): how often to fold new job history into the
+    # Prometheus counters. Every /metrics scrape also does a pass, so this only keeps
+    # them fresh between scrapes. 0 turns the monitor's pass off.
+    metrics_interval_seconds: float = float(os.getenv("METRICS_INTERVAL_SECONDS", "5"))
+
     # Retry backoff: delay = min(base * 2**retry_count, cap)
     backoff_base_seconds: float = float(os.getenv("BACKOFF_BASE_SECONDS", "2"))
     backoff_cap_seconds: float = float(os.getenv("BACKOFF_CAP_SECONDS", "60"))
