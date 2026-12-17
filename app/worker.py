@@ -19,7 +19,8 @@ import psycopg
 
 from .config import cfg
 from .db import NOTIFY_CHANNEL, Store, backoff_delay
-from .tasks import PERIODIC, TASKS, TaskLoadError, load_task_modules, parse_module_list
+from .tasks import (PERIODIC, TASKS, JobCancelled, TaskLoadError, _set_cancel_event,
+                    load_task_modules, parse_module_list)
 
 
 class WorkerPool:
@@ -35,6 +36,7 @@ class WorkerPool:
         self._conninfo = (database_url or cfg.database_url).replace("postgres://", "postgresql://", 1)
         self._stop = threading.Event()
         self._inflight: dict[int, str] = {}   # job_id -> worker_id
+        self._cancel: dict[int, threading.Event] = {}   # job_id -> set when cancel asked
         self._lock = threading.Lock()
         # Wake-ups: a generation counter guarded by a condition. A worker notes the
         # generation BEFORE it tries to claim and only sleeps if nothing new has
@@ -85,11 +87,18 @@ class WorkerPool:
                 inflight = list(self._inflight.items())
             for job_id, wid in inflight:
                 try:
-                    if not self.store.heartbeat(job_id, wid) and self._still_inflight(job_id, wid):
+                    state = self.store.beat(job_id, wid)
+                    if state == "lost" and self._still_inflight(job_id, wid):
                         # (a job that simply finished between our snapshot and the
                         # UPDATE is not a lost lease, so we re-check before warning)
                         print(f"[{wid}] lost lease on job {job_id} (requeued by monitor); "
                               f"its result will be discarded", flush=True)
+                    elif state == "cancel":
+                        with self._lock:
+                            ev = self._cancel.get(job_id)
+                        if ev is not None and not ev.is_set():
+                            print(f"[{wid}] cancel requested for job {job_id}", flush=True)
+                            ev.set()
                 except Exception:  # noqa: BLE001
                     pass
             self._stop.wait(cfg.heartbeat_seconds)
@@ -100,8 +109,13 @@ class WorkerPool:
 
     def _run_job(self, worker_id: str, job: dict) -> None:
         job_id = job["id"]
+        cancel = threading.Event()
+        if job.get("cancel_requested_at") is not None:
+            cancel.set()
         with self._lock:
             self._inflight[job_id] = worker_id
+            self._cancel[job_id] = cancel
+        _set_cancel_event(cancel)
         try:
             handler = TASKS.get(job["task"])
             if handler is None:
@@ -116,6 +130,15 @@ class WorkerPool:
                       f"result discarded (another worker owns it now)", flush=True)
             else:
                 print(f"[{worker_id}] ✓ job {job_id} ({job['task']}) succeeded", flush=True)
+        except JobCancelled as e:
+            # store.fail sees cancel_requested_at and ends the job 'cancelled', no retry.
+            # If a handler raises JobCancelled on its own (nobody asked), that is an
+            # ordinary failed attempt.
+            row = self.store.fail(job_id, f"JobCancelled: {e}", backoff_delay(
+                job["retry_count"], cfg.backoff_base_seconds, cfg.backoff_cap_seconds),
+                worker_id=worker_id)
+            if row is not None:
+                print(f"[{worker_id}] ⊘ job {job_id} ({job['task']}) {row['status']}", flush=True)
         except Exception as e:  # noqa: BLE001 - task failures are expected & handled
             delay = backoff_delay(job["retry_count"], cfg.backoff_base_seconds, cfg.backoff_cap_seconds)
             row = self.store.fail(job_id, f"{type(e).__name__}: {e}", delay, worker_id=worker_id)
@@ -123,11 +146,14 @@ class WorkerPool:
                 print(f"[{worker_id}] ! job {job_id} failed after losing its lease; "
                       f"ignored (another worker owns it now)", flush=True)
                 return
-            state = "dead-lettered" if row["status"] == "dead" else f"retry in {delay:.0f}s"
+            state = ("dead-lettered" if row["status"] == "dead" else
+                     "cancelled" if row["status"] == "cancelled" else f"retry in {delay:.0f}s")
             print(f"[{worker_id}] ✗ job {job_id} ({job['task']}) failed → {state}", flush=True)
         finally:
+            _set_cancel_event(None)
             with self._lock:
                 self._inflight.pop(job_id, None)
+                self._cancel.pop(job_id, None)
 
     def _worker_loop(self, n: int) -> None:
         worker_id = f"{self.base_id}-w{n}"

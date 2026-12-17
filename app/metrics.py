@@ -210,7 +210,7 @@ class MetricsMixin:
             ev = fam("qforge_job_events_total", "counter",
                      "Job lifecycle events since metrics began: enqueued, started, "
                      "succeeded, failed (an attempt that will retry), dead, retried, "
-                     "unblocked, cancelled.")
+                     "unblocked, cancelled, cancel_requested (a running job was asked to stop).")
             for r in conn.execute("SELECT task, queue, kind, n FROM job_counters "
                                   "ORDER BY 1, 2, 3").fetchall():
                 ev.add(r["n"], "", task=r["task"], queue=r["queue"], event=r["kind"])

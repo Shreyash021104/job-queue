@@ -41,6 +41,9 @@
   button.act:hover { border-color:var(--blue); }
   button.danger { color:var(--red); }
   button.danger:hover { border-color:var(--red); }
+  button.cancel { color:var(--amber); cursor:pointer; padding:2px 8px; }
+  button.cancel:hover { border-color:var(--amber); } button.cancel:disabled { opacity:.5; cursor:default; }
+  .stopping { color:var(--amber); font-size:10.5px; font-weight:700; text-transform:uppercase; margin-left:4px; }
   .tag { color:var(--purple); font-size:11px; }
   form.add { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 12px; }
   form.add input { background:#0b0e14; color:var(--fg); border:1px solid var(--border); border-radius:6px; font:12px ui-monospace,monospace; padding:5px 8px; min-width:0; }
@@ -78,7 +81,7 @@
   .dag a.step:hover { border-color:var(--blue); } .dag a.step.me { border-color:var(--green); box-shadow:0 0 0 1px var(--green) inset; }
   .dag .deps { color:var(--muted); font-size:10.5px; margin-top:3px; }
   .ev-started{color:var(--blue);} .ev-succeeded{color:var(--green);} .ev-failed{color:var(--amber);} .ev-dead{color:var(--red);}
-  .ev-retried{color:var(--purple);} .ev-unblocked{color:var(--purple);} .ev-cancelled{color:var(--amber);} .ev-enqueued{color:var(--muted);}
+  .ev-retried{color:var(--purple);} .ev-unblocked{color:var(--purple);} .ev-cancelled{color:var(--amber);} .ev-cancel_requested{color:var(--amber);} .ev-enqueued{color:var(--muted);}
   .ret { display:flex; flex-wrap:wrap; gap:10px 18px; align-items:center; margin:0 0 12px; font-size:12.5px; }
   .ret label { display:flex; align-items:center; gap:6px; }
   .ret input[type=number] { width:70px; background:#0b0e14; color:var(--fg); border:1px solid var(--border); border-radius:6px; font:12px ui-monospace,monospace; padding:4px 6px; }
@@ -139,6 +142,8 @@
   <div class="panel">
     <h2><span>Jobs</span> <span class="muted grow" style="text-transform:none; font-weight:400;">· newest first · auto-refresh</span>
       <span class="filters"><input id="f-task" placeholder="task" maxlength="200" aria-label="Filter jobs by task name" />
+      <input id="f-queue" placeholder="queue" maxlength="100" aria-label="Filter jobs by queue" style="width:90px" />
+      <button id="bulk-cancel" class="cancel write" type="button" title="Cancel every waiting job that matches the task and queue filters">Cancel waiting…</button>
       <input id="f-open" placeholder="open job #" inputmode="numeric" aria-label="Open a job by id" style="width:90px" /></span>
       <label class="muted" style="text-transform:none;font-weight:400" for="f-status">Show</label>
       <select id="f-status" aria-label="Filter jobs by status">
@@ -199,6 +204,7 @@
   <div class="sheet">
     <h2><span id="d-title">Job</span> <span id="d-status"></span><span class="grow"></span>
       <button id="d-retry" class="retry write" type="button" hidden title="Requeue with a fresh retry budget">Retry</button>
+      <button id="d-cancel" class="cancel write" type="button" hidden>Cancel</button>
       <button id="d-close" type="button" title="Close (Esc)">Close</button></h2>
     <dl class="kv" id="d-kv"></dl>
     <div id="d-wf"></div>
@@ -259,24 +265,39 @@ async function refresh() {
   $("c-dead").textContent = by.dead || 0;
 
   const f = $("f-status").value;
-  const ft = $("f-task").value.trim();
+  const ft = $("f-task").value.trim(), fq = $("f-queue").value.trim();
   const jobs = await (await api("/api/jobs?limit=100" + (f ? "&status=" + encodeURIComponent(f) : "")
-                                + (ft ? "&task=" + encodeURIComponent(ft) : ""))).json();
+                                + (ft ? "&task=" + encodeURIComponent(ft) : "")
+                                + (fq ? "&queue=" + encodeURIComponent(fq) : ""))).json();
   $("rows").innerHTML = jobs.map(j => `<tr>
     <td class="mono"><a class="jl" href="#job/${j.id}" title="Open job details">${j.id}</a></td>
     <td class="mono">${esc(j.task)}${j.schedule_name ? ` <span class="tag" title="enqueued by schedule ${esc(j.schedule_name)}">⏱ ${esc(j.schedule_name)}</span>` : ""}</td>
     <td class="muted">${esc(j.queue)}</td>
     <td class="muted mono">${j.priority}</td>
-    <td><span class="badge s-${esc(j.status)}">${esc(j.status)}</span></td>
+    <td style="white-space:nowrap"><span class="badge s-${esc(j.status)}">${esc(j.status)}</span>${stopping(j)}</td>
     <td class="mono">${j.attempts}</td>
     <td class="mono">${j.retry_count}/${j.max_retries}</td>
     <td class="mono muted">${j.step_name ? esc(j.step_name) : "—"}</td>
     <td class="err">${esc(j.last_error||"")}</td>
     <td>${(j.status === "dead" || j.status === "cancelled") && !j.workflow_id
-        ? `<button class="retry write" data-id="${j.id}" title="Requeue with a fresh retry budget">Retry</button>` : ""}</td>
-  </tr>`).join("") || `<tr><td colspan="10" class="muted" style="text-align:center;padding:20px">${f || ft ? "No matching jobs." : "No jobs yet — enqueue some via the API."}</td></tr>`;
+        ? `<button class="retry write" data-id="${j.id}" title="Requeue with a fresh retry budget">Retry</button>`
+        : canCancel(j) ? `<button class="cancel write" data-id="${j.id}" title="${j.status === "running" ? "Ask the running task to stop" : "Cancel: it will never run"}">Cancel</button>` : ""}</td>
+  </tr>`).join("") || `<tr><td colspan="10" class="muted" style="text-align:center;padding:20px">${f || ft || fq ? "No matching jobs." : "No jobs yet — enqueue some via the API."}</td></tr>`;
 }
 
+// Cancel: stand-alone jobs that have not finished. Workflow steps are cancelled
+// with their workflow (from the job detail drawer).
+const canCancel = (j) => !j.workflow_id && ["pending", "blocked", "failed", "running"].includes(j.status)
+                         && !(j.status === "running" && j.cancel_requested_at);
+const stopping = (j) => j.status === "running" && j.cancel_requested_at
+  ? `<span class="stopping" title="Cancel requested ${esc(utc(j.cancel_requested_at))}: the task stops at its next check">stopping</span>` : "";
+async function cancelJob(id) {
+  const r = await api(`/jobs/${id}/cancel`, { method: "POST" });
+  const body = await r.json().catch(() => ({}));
+  toast(!r.ok ? `Cancel failed: ${body.detail || r.status}`
+      : body.outcome === "cancelled" ? `Job ${id} cancelled` : `Job ${id} is running: asked it to stop`);
+  return r.ok;
+}
 function ago(iso) {
   if (!iso) return "—";
   const d = (new Date(iso) - Date.now()) / 1000, a = Math.abs(d);
@@ -308,6 +329,8 @@ function toast(msg) {
 }
 
 $("rows").addEventListener("click", async (e) => {
+  const c = e.target.closest("button.cancel");
+  if (c) { c.disabled = true; await cancelJob(c.dataset.id); refresh().catch(() => {}); return; }
   const b = e.target.closest("button.retry"); if (!b) return;
   b.disabled = true;
   const r = await api(`/jobs/${b.dataset.id}/retry`, { method: "POST" });
@@ -344,6 +367,28 @@ $("add-schedule").addEventListener("submit", async (e) => {
   refreshSchedules();
 });
 $("f-status").addEventListener("change", () => refresh().catch(() => {}));
+$("f-queue").addEventListener("input", () => { clearTimeout(refresh._t); refresh._t = setTimeout(() => refresh().catch(() => {}), 250); });
+// Bulk cancel uses the task and queue filters. Dry run first, so the confirm shows a real count.
+$("bulk-cancel").addEventListener("click", async () => {
+  const task = $("f-task").value.trim(), queue = $("f-queue").value.trim();
+  const filt = Object.assign({}, task ? { task } : {}, queue ? { queue } : {});
+  const what = task || queue ? [task && `task "${task}"`, queue && `queue "${queue}"`].filter(Boolean).join(" in ")
+                             : "ALL tasks and queues";
+  const post = (b) => api("/jobs/cancel", { method: "POST", headers: { "content-type": "application/json" },
+                                            body: JSON.stringify(Object.assign({ all: !task && !queue }, filt, b)) });
+  const dr = await post({ dry_run: true }), d = await dr.json().catch(() => ({}));
+  if (!dr.ok) { toast(`Failed: ${d.detail || dr.status}`); return; }
+  if (!d.matched) { toast(`No waiting jobs for ${what}`); return; }
+  const reason = prompt(`Cancel ${d.matched.toLocaleString()} waiting job(s) for ${what}? They will never run. `
+                        + `Running jobs and workflow steps are not touched.\n\nReason (optional):`, "");
+  if (reason === null) return;
+  $("bulk-cancel").disabled = true;
+  const r = await post(reason ? { reason } : {}), out = await r.json().catch(() => ({}));
+  $("bulk-cancel").disabled = false;
+  toast(r.ok ? `Cancelled ${out.cancelled.toLocaleString()} job(s)${out.more ? "; more remain, run it again" : ""}`
+             : `Failed: ${out.detail || r.status}`);
+  refresh().catch(() => {});
+});
 $("f-task").addEventListener("input", () => { clearTimeout(refresh._t); refresh._t = setTimeout(() => refresh().catch(() => {}), 250); });
 $("f-open").addEventListener("keydown", (e) => {
   if (e.key !== "Enter") return;
@@ -368,7 +413,8 @@ function dagHtml(wf, meId) {
   const cols = [];
   wf.steps.forEach(s => { const k = d(s.step_name); (cols[k] = cols[k] || []).push(s); });
   return `<h3>Workflow <span class="mono" style="text-transform:none">${esc(wf.name)}</span>
-      <span class="badge s-${esc(wf.status === "failed" ? "dead" : wf.status === "running" ? "running" : "succeeded")}">${esc(wf.status)}</span></h3>
+      <span class="badge s-${esc(wf.status === "failed" ? "dead" : wf.status === "running" ? "running" : wf.status === "cancelled" ? "cancelled" : "succeeded")}">${esc(wf.status)}</span>
+      ${wf.status === "running" ? `<button class="cancel write" id="d-wf-cancel" data-wf="${esc(wf.id)}" type="button" title="Cancel every waiting step and ask running steps to stop">Cancel workflow</button>` : ""}</h3>
     <div class="dag">${cols.map((c, i) => `<div class="col"><div class="lvl">${i === 0 ? "start" : "then"}</div>${(c || []).map(s => `
       <a class="step${s.id === meId ? " me" : ""}" href="#job/${s.id}" title="Open step ${esc(s.step_name)} (job ${s.id})">
         <span class="mono">${esc(s.step_name)}</span> <span class="badge s-${esc(s.status)}">${esc(s.status)}</span>
@@ -385,12 +431,14 @@ function eventDetails(e) {
 async function renderDetail(id) {
   const r = await api("/jobs/" + id);
   if (r.status === 404) { $("d-title").textContent = `Job #${id}`; $("d-status").innerHTML = ""; $("d-kv").innerHTML = '<dd class="muted">No such job.</dd>';
-    ["d-wf", "d-out", "d-events"].forEach(k => $(k).innerHTML = ""); $("d-payload").textContent = ""; $("d-retry").hidden = true; return; }
+    ["d-wf", "d-out", "d-events"].forEach(k => $(k).innerHTML = ""); $("d-payload").textContent = ""; $("d-retry").hidden = true; $("d-cancel").hidden = true; return; }
   const j = await r.json();
   const ev = await (await api(`/jobs/${id}/events`)).json();
   if (openJob !== id) return;   // user moved on while we were fetching
   $("d-title").innerHTML = `Job #${j.id} <span class="mono">${esc(j.task)}</span>`;
-  $("d-status").innerHTML = `<span class="badge s-${esc(j.status)}">${esc(j.status)}</span>`;
+  $("d-status").innerHTML = `<span class="badge s-${esc(j.status)}">${esc(j.status)}</span>${stopping(j)}`;
+  $("d-cancel").hidden = !canCancel(j); $("d-cancel").disabled = false;
+  $("d-cancel").title = j.status === "running" ? "Ask the running task to stop" : "Cancel: it will never run";
   $("d-retry").hidden = !((j.status === "dead" || j.status === "cancelled") && !j.workflow_id);
   $("d-retry").disabled = false;
   const row = (k, v) => `<dt>${k}</dt><dd>${v}</dd>`;
@@ -402,6 +450,7 @@ async function renderDetail(id) {
     row("Started", when(j.started_at)), row("Finished", when(j.finished_at)),
     j.locked_by ? row(j.status === "running" ? "Worker" : "Last worker", `<span class="mono">${esc(j.locked_by)}</span>${j.status === "running" && j.heartbeat_at ? ` · heartbeat ${ago(j.heartbeat_at)}` : ""}`) : "",
     j.schedule_name ? row("Schedule", `<span class="tag">⏱ ${esc(j.schedule_name)}</span>`) : "",
+    j.cancel_requested_at ? row("Cancel", `requested ${when(j.cancel_requested_at)}${j.cancel_reason ? ` · <span class="mono">${esc(j.cancel_reason)}</span>` : ""}${j.status === "succeeded" ? ' · <span class="muted">it finished anyway</span>' : ""}`) : "",
   ].join("");
   $("d-payload").textContent = fmtJson(j.payload);
   $("d-out").innerHTML = (j.status === "succeeded" ? `<h3>Result</h3><pre class="json">${esc(fmtJson(j.result))}</pre>` : "")
@@ -430,6 +479,20 @@ window.addEventListener("hashchange", routeFromHash);
 $("d-close").addEventListener("click", closeDetail);
 $("detail").addEventListener("click", (e) => { if (e.target.id === "detail") closeDetail(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openJob != null) closeDetail(); });
+$("d-cancel").addEventListener("click", async () => {
+  const id = openJob; $("d-cancel").disabled = true;
+  await cancelJob(id); renderDetail(id).catch(() => {}); refresh().catch(() => {});
+});
+$("d-wf").addEventListener("click", async (e) => {
+  const b = e.target.closest("#d-wf-cancel"); if (!b) return;
+  if (!confirm("Cancel this workflow? Waiting steps are cancelled and running steps are asked to stop.")) return;
+  b.disabled = true;
+  const r = await api(`/workflows/${encodeURIComponent(b.dataset.wf)}/cancel`, { method: "POST" });
+  const out = await r.json().catch(() => ({}));
+  toast(r.ok ? `Workflow cancelled: ${out.cancel.cancelled} step(s) cancelled, ${out.cancel.cancel_requested} asked to stop`
+             : `Cancel failed: ${out.detail || r.status}`);
+  if (openJob != null) renderDetail(openJob).catch(() => {}); refresh().catch(() => {});
+});
 $("d-retry").addEventListener("click", async () => {
   const id = openJob; $("d-retry").disabled = true;
   const r = await api(`/jobs/${id}/retry`, { method: "POST" });

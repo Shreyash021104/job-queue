@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from .auth import Auth, Role
 from .config import cfg
-from .db import MAX_RETENTION_HOURS, Store
+from .db import MAX_BULK_CANCEL, MAX_RETENTION_HOURS, Store
 from .metrics import MAX_WINDOW_MINUTES
 
 log = logging.getLogger("qforge.api")
@@ -103,6 +103,21 @@ class EnqueueBody(BaseModel):
 
 
 JobStatus = Literal["pending", "blocked", "running", "succeeded", "failed", "dead", "cancelled"]
+
+
+class CancelBody(BaseModel):
+    reason: Optional[str] = Field(None, max_length=500,
+                                  description="Why; shown in the job's history and last_error.")
+
+
+class BulkCancelBody(BaseModel):
+    task: Optional[str] = Field(None, min_length=1, max_length=200)
+    queue: Optional[str] = Field(None, min_length=1, max_length=100)
+    schedule: Optional[str] = Field(None, min_length=1, max_length=200)
+    all: bool = Field(False, description="Required to cancel with no filter at all.")
+    dry_run: bool = Field(False, description="Only count what would be cancelled.")
+    reason: Optional[str] = Field(None, max_length=500)
+    limit: int = Field(MAX_BULK_CANCEL, ge=1, le=MAX_BULK_CANCEL)
 
 
 class StepBody(BaseModel):
@@ -213,6 +228,50 @@ async def retry_job(job_id: int, _: Role = Admin):
                                  "resubmit the workflow")
     raise HTTPException(409, f"only dead or cancelled jobs can be retried "
                              f"(job is {existing['status']})")
+
+
+# ── Cancel ────────────────────────────────────────────────────────────────
+@app.post("/jobs/cancel")
+def cancel_matching(body: BulkCancelBody, _: Role = Admin):
+    """Cancel every waiting (pending or retry-scheduled) stand-alone job matching
+    all the given filters. Running jobs and workflow steps are left alone. Use
+    `dry_run` to see the count first. With no filter you must pass `all: true`."""
+    if not (body.task or body.queue or body.schedule or body.all):
+        raise HTTPException(400, "give task, queue or schedule, or all=true to cancel "
+                                 "every waiting job")
+    return _store.cancel_matching(task=body.task, queue=body.queue, schedule=body.schedule,
+                                  reason=body.reason, dry_run=body.dry_run, limit=body.limit)
+
+
+@app.post("/jobs/{job_id}/cancel")
+def cancel_job(job_id: int, body: Optional[CancelBody] = None, _: Role = Admin):
+    """Cancel a job. A waiting job is cancelled at once and never runs (200,
+    `outcome: cancelled`). A running job is asked to stop (202, `outcome:
+    cancel_requested`): its worker sees the request within HEARTBEAT_SECONDS and
+    the handler can check `cancel_requested()`. Cancelling twice is harmless."""
+    outcome, job = _store.cancel(job_id, body.reason if body else None)
+    if outcome == "not_found":
+        raise HTTPException(404, "job not found")
+    if outcome == "workflow_step":
+        raise HTTPException(409, "this job is a workflow step; cancel the workflow "
+                                 f"(POST /workflows/{job['workflow_id']}/cancel)")
+    if outcome == "finished":
+        raise HTTPException(409, f"job already finished (status {job['status']})")
+    return JSONResponse({"outcome": outcome, "job": jsonable_encoder(job)},
+                        status_code=200 if outcome == "cancelled" else 202)
+
+
+@app.post("/workflows/{workflow_id}/cancel")
+def cancel_workflow(workflow_id: uuid.UUID, body: Optional[CancelBody] = None,
+                    _: Role = Admin):
+    """Cancel a running workflow: waiting steps are cancelled, running steps are
+    asked to stop, and the workflow is marked cancelled."""
+    outcome, wf = _store.cancel_workflow(workflow_id, body.reason if body else None)
+    if outcome == "not_found":
+        raise HTTPException(404, "workflow not found")
+    if outcome == "finished":
+        raise HTTPException(409, f"workflow already finished (status {wf['status']})")
+    return jsonable_encoder(wf)
 
 
 @app.post("/workflows")

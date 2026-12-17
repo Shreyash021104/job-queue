@@ -13,6 +13,7 @@ import math
 from datetime import datetime
 from typing import Any, Optional
 
+import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
@@ -26,7 +27,15 @@ from .metrics import METRICS_SCHEMA, MetricsMixin
 #   succeeded → done
 #   failed    → attempt failed, will retry (transient state between attempts)
 #   dead      → exhausted retries → dead-letter
-#   cancelled → a DAG step whose upstream failed
+#   cancelled → stopped on purpose (POST /jobs/{id}/cancel, a workflow cancel, a
+#               bulk cancel) or a DAG step whose upstream failed. Never retried
+#               automatically; a stand-alone one can be retried by hand.
+#
+# Cancelling a RUNNING job is cooperative: it sets cancel_requested_at, the worker
+# sees it on its next heartbeat, and the handler can check app.tasks.cancel_requested()
+# (or call raise_if_cancelled()). If the handler then raises, or its worker dies, the
+# job ends 'cancelled' with no retry. If it returns normally anyway, the work was done
+# and the job ends 'succeeded' (the same rule as Oban and River).
 
 NOTIFY_CHANNEL = "qforge_jobs"
 
@@ -39,7 +48,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 CREATE TABLE IF NOT EXISTS workflows (
   id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name       text NOT NULL,
-  status     text NOT NULL DEFAULT 'running',   -- running | succeeded | failed
+  status     text NOT NULL DEFAULT 'running',   -- running | succeeded | failed | cancelled
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -168,7 +177,7 @@ BEGIN
                           error, retry_at, duration_ms)
   VALUES (NEW.id, k, OLD.status, NEW.status, NEW.attempts,
           COALESCE(NEW.locked_by, OLD.locked_by),
-          CASE WHEN k IN ('failed', 'dead') THEN NEW.last_error END,
+          CASE WHEN k IN ('failed', 'dead', 'cancelled') THEN NEW.last_error END,
           CASE WHEN k = 'failed' THEN NEW.scheduled_at END,
           dur);
   RETURN NULL;
@@ -176,6 +185,12 @@ END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS jobs_history ON jobs;
 CREATE TRIGGER jobs_history AFTER INSERT OR UPDATE OF status ON jobs
   FOR EACH ROW EXECUTE FUNCTION qforge_job_event();
+
+-- Cancellation (see the lifecycle notes in app/db.py). A running job is not
+-- stopped at once: the request is recorded here and its worker sees it on the
+-- next heartbeat.
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS cancel_requested_at timestamptz;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS cancel_reason text;
 
 -- Retention: finished jobs (and, through ON DELETE CASCADE, their history) are
 -- deleted after a per-status age. One row holds the policy so the API, the
@@ -202,7 +217,7 @@ CREATE INDEX IF NOT EXISTS jobs_finished_idx
 
 # Every value job_events.kind can take (the dashboard colours each one).
 EVENT_KINDS = ("enqueued", "started", "succeeded", "failed", "dead", "unblocked",
-               "retried", "cancelled", "status_changed")
+               "retried", "cancelled", "cancel_requested", "status_changed")
 
 # Job statuses that mean "a previous run of this schedule hasn't finished yet".
 ACTIVE_STATUSES = ("pending", "running", "failed", "blocked")
@@ -234,6 +249,67 @@ def enqueue_in(conn, task: str, payload: dict | None = None, *, queue: str = "de
     ).fetchone()
 
 
+# ── Cancellation ──────────────────────────────────────────────────────────
+# Statuses a job can be cancelled from straight away (it is not running anywhere).
+# 'failed' is listed for safety: today a failed attempt goes straight back to
+# 'pending' with a retry time, which is also cancellable.
+CANCEL_NOW = ("pending", "blocked", "failed")
+# What one bulk cancel call may touch at most, and how many rows one transaction takes.
+MAX_BULK_CANCEL = 100_000
+_BULK_BATCH = 1000
+
+
+def cancel_message(reason: Optional[str]) -> str:
+    return f"cancelled: {reason}" if reason else "cancelled"
+
+
+def _cancel_locked(cur, job: dict, reason: Optional[str]) -> tuple[str, dict]:
+    """Cancel a job whose row the caller has locked (FOR UPDATE).
+
+    Returns (outcome, row): 'cancelled' (it was waiting and will never run),
+    'cancel_requested' (it is running; its worker is told on the next heartbeat),
+    or 'finished' (already succeeded/dead/cancelled; nothing changed)."""
+    if job["status"] in CANCEL_NOW:
+        row = cur.execute(
+            """UPDATE jobs SET status='cancelled', finished_at=now(), updated_at=now(),
+                      locked_by=NULL, heartbeat_at=NULL, last_error=%s,
+                      cancel_requested_at=now(), cancel_reason=%s
+               WHERE id=%s RETURNING *""",
+            (cancel_message(reason), reason, job["id"])).fetchone()
+        return "cancelled", row
+    if job["status"] == "running":
+        if job["cancel_requested_at"] is not None:
+            return "cancel_requested", job          # asked before; keep the first request
+        row = cur.execute(
+            """UPDATE jobs SET cancel_requested_at=now(), cancel_reason=%s, updated_at=now()
+               WHERE id=%s RETURNING *""", (reason, job["id"])).fetchone()
+        # Not a status change, so the history trigger does not see it: record it here
+        # (honouring the same per-database opt-out as the trigger).
+        cur.execute(
+            """INSERT INTO job_events (job_id, kind, from_status, to_status, attempt, worker, error)
+               SELECT %s, 'cancel_requested', 'running', 'running', %s, %s, %s
+               WHERE current_setting('qforge.history', true) IS DISTINCT FROM 'off'""",
+            (row["id"], row["attempts"], row["locked_by"], reason))
+        return "cancel_requested", row
+    return "finished", job
+
+
+def cancel_in(conn, job_id: int, reason: Optional[str] = None) -> tuple[str, Optional[dict]]:
+    """Cancel one stand-alone job using a connection (and transaction) the caller
+    owns, so a cancel can commit or roll back together with your own writes.
+
+    Returns (outcome, row) where outcome is 'cancelled', 'cancel_requested',
+    'finished', 'not_found' or 'workflow_step' (cancel the workflow instead: a
+    single cancelled step would leave the steps after it blocked forever)."""
+    cur = conn.cursor(row_factory=dict_row)
+    job = cur.execute("SELECT * FROM jobs WHERE id=%s FOR UPDATE", (job_id,)).fetchone()
+    if job is None:
+        return "not_found", None
+    if job["workflow_id"] is not None:
+        return "workflow_step", job
+    return _cancel_locked(cur, job, reason)
+
+
 # ── Retention ─────────────────────────────────────────────────────────────
 # Finished stand-alone job statuses the purge deletes, and the policy column that
 # holds each one's maximum age in hours.
@@ -247,18 +323,20 @@ _JOB_AGE = "COALESCE(finished_at, updated_at)"
 # DELETE CASCADE), never step by step: _advance_workflow decides what to unblock
 # from the steps that are 'succeeded', so deleting one step of a workflow that is
 # still running would strand the steps that depend on it. A workflow qualifies
-# once it is succeeded/failed, none of its steps is still active (a parallel step
+# once it is succeeded/failed/cancelled, none of its steps is still active (a parallel step
 # of a failed workflow may still be running) and its newest step is old enough.
 _WF_DOOMED = """
   SELECT w.id,
          (SELECT count(*) FROM jobs j WHERE j.workflow_id = w.id) AS njobs
   FROM workflows w
-  WHERE ((w.status = 'succeeded' AND %(s)s > 0) OR (w.status = 'failed' AND %(d)s > 0))
+  WHERE ((w.status = 'succeeded' AND %(s)s > 0) OR (w.status = 'failed' AND %(d)s > 0)
+         OR (w.status = 'cancelled' AND %(c)s > 0))
     AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.workflow_id = w.id
                     AND j.status IN ('pending', 'running', 'failed', 'blocked'))
     AND COALESCE((SELECT max(COALESCE(j.finished_at, j.updated_at)) FROM jobs j
                   WHERE j.workflow_id = w.id), w.created_at)
-        < now() - make_interval(hours => CASE w.status WHEN 'succeeded' THEN %(s)s ELSE %(d)s END)
+        < now() - make_interval(hours => CASE w.status WHEN 'succeeded' THEN %(s)s
+                                                       WHEN 'cancelled' THEN %(c)s ELSE %(d)s END)
 """
 
 
@@ -317,7 +395,7 @@ class RetentionMixin:
                     (status, h)).fetchone()["n"]
             wf = conn.execute(
                 f"SELECT count(*) AS n, COALESCE(sum(njobs), 0) AS jobs FROM ({_WF_DOOMED}) x",
-                {"s": hours["succeeded"], "d": hours["dead"]}).fetchone()
+                {"s": hours["succeeded"], "d": hours["dead"], "c": hours["cancelled"]}).fetchone()
             eligible["workflows"] = wf["n"]
             eligible["workflow_jobs"] = int(wf["jobs"])
             oldest = {r["status"]: r["at"] for r in conn.execute(
@@ -361,7 +439,7 @@ class RetentionMixin:
                 out[status] += n
                 if n < batch_size:
                     break
-        if hours["succeeded"] or hours["dead"]:
+        if hours["succeeded"] or hours["dead"] or hours["cancelled"]:
             for _ in range(max_batches):
                 with self.pool.connection() as conn:
                     rows = conn.execute(
@@ -369,7 +447,7 @@ class RetentionMixin:
                             DELETE FROM workflows w USING doomed d WHERE w.id = d.id
                             RETURNING d.njobs""",
                         {"s": hours["succeeded"], "d": hours["dead"],
-                         "lim": batch_size}).fetchall()
+                         "c": hours["cancelled"], "lim": batch_size}).fetchall()
                 out["workflows"] += len(rows)
                 out["workflow_jobs"] += sum(r["njobs"] for r in rows)
                 if len(rows) < batch_size:
@@ -435,14 +513,21 @@ class Store(RetentionMixin, MetricsMixin):
     def heartbeat(self, job_id: int, worker_id: str) -> bool:
         """Refresh the lease. Returns False if this worker no longer owns the job
         (the monitor requeued it), so the caller knows its result will be ignored."""
+        return self.beat(job_id, worker_id) != "lost"
+
+    def beat(self, job_id: int, worker_id: str) -> str:
+        """Refresh the lease and report what the worker should know: 'ok', 'lost'
+        (another worker owns it now) or 'cancel' (someone asked to cancel it)."""
         with self.pool.connection() as conn:
             row = conn.execute(
                 """UPDATE jobs SET heartbeat_at = now()
                    WHERE id = %s AND locked_by = %s AND status = 'running'
-                   RETURNING id""",
+                   RETURNING cancel_requested_at""",
                 (job_id, worker_id),
             ).fetchone()
-            return row is not None
+            if row is None:
+                return "lost"
+            return "cancel" if row["cancel_requested_at"] is not None else "ok"
 
     @staticmethod
     def _owner_clause(worker_id: Optional[str]) -> tuple[str, tuple]:
@@ -482,7 +567,19 @@ class Store(RetentionMixin, MetricsMixin):
             if job is None:
                 return None
             new_retry = job["retry_count"] + 1
-            if new_retry <= job["max_retries"]:
+            if job["cancel_requested_at"] is not None:
+                # Cancelled while running and the handler stopped (JobCancelled or any
+                # other error): end it here, never retry it.
+                row = conn.execute(
+                    """UPDATE jobs SET status='cancelled', retry_count=%s, last_error=%s,
+                              finished_at=now(), locked_by=NULL, updated_at=now()
+                       WHERE id=%s RETURNING *""",
+                    (new_retry, f"{cancel_message(job['cancel_reason'])} (stopped with {error})",
+                     job_id),
+                ).fetchone()
+                if row["workflow_id"]:
+                    self._fail_workflow(conn, row["workflow_id"])
+            elif new_retry <= job["max_retries"]:
                 row = conn.execute(
                     """UPDATE jobs SET status='pending', retry_count=%s, last_error=%s,
                               locked_by=NULL, heartbeat_at=NULL,
@@ -508,7 +605,8 @@ class Store(RetentionMixin, MetricsMixin):
         attempt, so a job that keeps killing workers eventually dead-letters)."""
         with self.pool.connection() as conn:
             rows = conn.execute(
-                """SELECT id, retry_count, max_retries, workflow_id FROM jobs
+                """SELECT id, retry_count, max_retries, workflow_id, cancel_requested_at,
+                          cancel_reason FROM jobs
                    WHERE status='running' AND heartbeat_at < now() - make_interval(secs => %s)
                    FOR UPDATE SKIP LOCKED""",
                 (stale_seconds,),
@@ -516,7 +614,19 @@ class Store(RetentionMixin, MetricsMixin):
             n = 0
             for job in rows:
                 new_retry = job["retry_count"] + 1
-                if new_retry <= job["max_retries"]:
+                if job["cancel_requested_at"] is not None:
+                    # Its worker died after a cancel was asked for: finish the cancel
+                    # instead of running it again somewhere else.
+                    conn.execute(
+                        """UPDATE jobs SET status='cancelled', retry_count=%s, last_error=%s,
+                                  finished_at=now(), locked_by=NULL, updated_at=now()
+                           WHERE id=%s""",
+                        (new_retry, f"{cancel_message(job['cancel_reason'])} "
+                                    f"(worker stopped heartbeating)", job["id"]),
+                    )
+                    if job["workflow_id"]:
+                        self._fail_workflow(conn, job["workflow_id"])
+                elif new_retry <= job["max_retries"]:
                     conn.execute(
                         """UPDATE jobs SET status='pending', retry_count=%s,
                                   last_error='worker heartbeat timeout (requeued)',
@@ -546,11 +656,108 @@ class Store(RetentionMixin, MetricsMixin):
         with self.pool.connection() as conn:
             return conn.execute(
                 """UPDATE jobs SET status='pending', retry_count=0, scheduled_at=now(),
-                          locked_by=NULL, heartbeat_at=NULL, finished_at=NULL, updated_at=now()
+                          locked_by=NULL, heartbeat_at=NULL, finished_at=NULL, updated_at=now(),
+                          cancel_requested_at=NULL, cancel_reason=NULL
                    WHERE id=%s AND status IN ('dead','cancelled') AND workflow_id IS NULL
                    RETURNING *""",
                 (job_id,),
             ).fetchone()
+
+    # ── Cancel ─────────────────────────────────────────────────────────────
+    def cancel(self, job_id: int, reason: Optional[str] = None) -> tuple[str, Optional[dict]]:
+        """Cancel one stand-alone job. See cancel_in for the outcomes."""
+        with self.pool.connection() as conn:
+            return cancel_in(conn, job_id, reason)
+
+    def cancel_workflow(self, workflow_id, reason: Optional[str] = None) -> tuple[str, Optional[dict]]:
+        """Cancel a running workflow: steps that are waiting are cancelled, running
+        steps are asked to stop, and the workflow is marked 'cancelled'.
+
+        Returns (outcome, workflow) with outcome 'cancelled', 'not_found' or
+        'finished' (it already succeeded, failed or was cancelled). The workflow
+        dict gets a `cancel` summary: {cancelled: n, cancel_requested: n}.
+
+        Locking order: every step row first (running steps first, then by id), then
+        the workflow row. complete()/fail() lock their own step before touching the
+        workflow, so taking the running steps first means a step that is finishing
+        right now completes before we look at it, instead of deadlocking with us."""
+        for attempt in range(3):
+            try:
+                return self._cancel_workflow_once(workflow_id, reason)
+            except psycopg.errors.DeadlockDetected:
+                if attempt == 2:
+                    raise
+        raise AssertionError("unreachable")
+
+    def _cancel_workflow_once(self, workflow_id, reason):
+        with self.pool.connection() as conn:
+            steps = conn.execute(
+                """SELECT * FROM jobs WHERE workflow_id=%s
+                   ORDER BY (status = 'running') DESC, id FOR UPDATE""",
+                (workflow_id,)).fetchall()
+            wf = conn.execute("SELECT * FROM workflows WHERE id=%s FOR UPDATE",
+                              (workflow_id,)).fetchone()
+            if wf is None:
+                return "not_found", None
+            if wf["status"] != "running":
+                return "finished", wf
+            summary = {"cancelled": 0, "cancel_requested": 0}
+            cur = conn.cursor(row_factory=dict_row)
+            for job in steps:
+                outcome, _ = _cancel_locked(cur, job, reason)
+                if outcome in summary:
+                    summary[outcome] += 1
+            wf = conn.execute("UPDATE workflows SET status='cancelled' WHERE id=%s RETURNING *",
+                              (workflow_id,)).fetchone()
+            wf["cancel"] = summary
+            return "cancelled", wf
+
+    def cancel_matching(self, *, task: Optional[str] = None, queue: Optional[str] = None,
+                        schedule: Optional[str] = None, reason: Optional[str] = None,
+                        dry_run: bool = False, limit: int = MAX_BULK_CANCEL) -> dict:
+        """Cancel every waiting stand-alone job that matches all the given filters
+        (exact task / queue / schedule name; none given = every waiting job).
+
+        Running jobs and workflow steps are not touched: cancel those one by one or
+        cancel the workflow. Works in batches of 1000, each its own short
+        transaction with FOR UPDATE SKIP LOCKED, so it never blocks workers (a job
+        a worker is claiming at this instant is skipped and will run). Returns
+        {matched} for a dry run, else {cancelled, more} where `more` means the
+        limit was reached and another call would cancel more."""
+        if limit < 1:
+            raise ValueError("limit must be >= 1")
+        where = ["status = ANY(%s)", "workflow_id IS NULL"]
+        args: list[Any] = [list(CANCEL_NOW)]
+        for col, val in (("task", task), ("queue", queue), ("schedule_name", schedule)):
+            if val:
+                where.append(f"{col} = %s")
+                args.append(val)
+        cond = " AND ".join(where)
+        if dry_run:
+            with self.pool.connection() as conn:
+                return {"matched": conn.execute(f"SELECT count(*) AS n FROM jobs WHERE {cond}",
+                                                args).fetchone()["n"]}
+        total = 0
+        while total < limit:
+            batch = min(_BULK_BATCH, limit - total)
+            with self.pool.connection() as conn:
+                n = len(conn.execute(
+                    f"""WITH doomed AS (
+                          SELECT id FROM jobs WHERE {cond}
+                          ORDER BY id LIMIT %s FOR UPDATE SKIP LOCKED)
+                        UPDATE jobs j SET status='cancelled', finished_at=now(), updated_at=now(),
+                               locked_by=NULL, heartbeat_at=NULL, last_error=%s,
+                               cancel_requested_at=now(), cancel_reason=%s
+                        FROM doomed d WHERE j.id = d.id
+                        RETURNING j.id""",
+                    (*args, batch, cancel_message(reason), reason)).fetchall())
+            total += n
+            if n < batch:
+                return {"cancelled": total, "more": False}
+        with self.pool.connection() as conn:
+            more = conn.execute(f"SELECT EXISTS (SELECT 1 FROM jobs WHERE {cond}) AS m",
+                                args).fetchone()["m"]
+        return {"cancelled": total, "more": more}
 
     # ── DAG workflows ──────────────────────────────────────────────────────
     def submit_workflow(self, name: str, steps: list[dict]) -> dict:
@@ -580,7 +787,11 @@ class Store(RetentionMixin, MetricsMixin):
 
     def _advance_workflow(self, conn, workflow_id) -> None:
         """After a step succeeds: unblock steps whose deps are all satisfied, and
-        mark the workflow succeeded when every step is done."""
+        mark the workflow succeeded when every step is done. A cancelled or failed
+        workflow is left alone (a running step may still finish after a cancel)."""
+        wf = conn.execute("SELECT status FROM workflows WHERE id=%s", (workflow_id,)).fetchone()
+        if wf is None or wf["status"] != "running":
+            return
         done = {r["step_name"] for r in conn.execute(
             "SELECT step_name FROM jobs WHERE workflow_id=%s AND status='succeeded'",
             (workflow_id,)).fetchall()}
@@ -595,7 +806,8 @@ class Store(RetentionMixin, MetricsMixin):
             "SELECT count(*) AS n FROM jobs WHERE workflow_id=%s AND status <> 'succeeded'",
             (workflow_id,)).fetchone()["n"]
         if remaining == 0:
-            conn.execute("UPDATE workflows SET status='succeeded' WHERE id=%s", (workflow_id,))
+            conn.execute("UPDATE workflows SET status='succeeded' WHERE id=%s AND status='running'",
+                         (workflow_id,))
 
     def _fail_workflow(self, conn, workflow_id) -> None:
         """A step dead-lettered: cancel remaining blocked/pending steps and mark
@@ -604,7 +816,9 @@ class Store(RetentionMixin, MetricsMixin):
             """UPDATE jobs SET status='cancelled', updated_at=now()
                WHERE workflow_id=%s AND status IN ('blocked','pending')""",
             (workflow_id,))
-        conn.execute("UPDATE workflows SET status='failed' WHERE id=%s", (workflow_id,))
+        # A workflow that was cancelled stays 'cancelled'.
+        conn.execute("UPDATE workflows SET status='failed' WHERE id=%s AND status='running'",
+                     (workflow_id,))
 
     # ── Recurring (cron) schedules ─────────────────────────────────────────
     SCHEDULE_FIELDS = ("cron", "task", "payload", "queue", "priority", "max_retries",

@@ -6,6 +6,7 @@ permanent failure (dead-letter), and long-running (to demo crash requeue)."""
 from __future__ import annotations
 
 import importlib
+import threading
 import time
 from typing import Any, Callable, Iterable
 
@@ -20,6 +21,54 @@ PERIODIC: dict[str, dict] = {}
 
 class TaskLoadError(RuntimeError):
     """A user task module could not be imported or registered nothing usable."""
+
+
+# ── Cooperative cancellation ──────────────────────────────────────────────
+# Python cannot safely kill a thread, so a running job is cancelled cooperatively:
+# the worker's heartbeat thread notices the request (within HEARTBEAT_SECONDS) and
+# sets an Event that the handler can check between units of work.
+class JobCancelled(Exception):
+    """Raise this (or call raise_if_cancelled()) to stop a job that was asked to
+    cancel. The job ends 'cancelled' and is not retried."""
+
+
+_current = threading.local()
+
+
+def _set_cancel_event(ev: threading.Event | None) -> None:
+    """Called by the worker around each handler call (one job per thread)."""
+    _current.cancel = ev
+
+
+def cancel_requested() -> bool:
+    """True once someone has asked to cancel the job this thread is running.
+    Always False outside a worker (for example in a unit test calling the handler)."""
+    ev = getattr(_current, "cancel", None)
+    return ev is not None and ev.is_set()
+
+
+def raise_if_cancelled() -> None:
+    """Raise JobCancelled if the current job was asked to cancel. Call it between
+    steps of a long task:
+
+        @task("export_report")
+        def export_report(payload, job):
+            for page in pages(payload):
+                raise_if_cancelled()
+                write(page)
+    """
+    if cancel_requested():
+        raise JobCancelled("cancel requested")
+
+
+def wait_or_cancel(seconds: float) -> bool:
+    """Sleep up to `seconds`, waking early if the job is cancelled. Returns True
+    if it was cancelled. Use instead of time.sleep in a task that waits."""
+    ev = getattr(_current, "cancel", None)
+    if ev is None:
+        time.sleep(seconds)
+        return False
+    return ev.wait(seconds)
 
 
 def task(name: str, *, cron: str | None = None, payload: dict | None = None,
@@ -133,6 +182,8 @@ def _fail_always(payload: dict, job: dict) -> Any:
 
 @task("slow")
 def _slow(payload: dict, job: dict) -> Any:
-    """Long-running — kill the worker mid-run to demo heartbeat-based requeue."""
-    time.sleep(float(payload.get("seconds", 30)))
+    """Long-running — kill the worker mid-run to demo heartbeat-based requeue, or
+    cancel it from the dashboard to demo cooperative cancellation."""
+    if wait_or_cancel(float(payload.get("seconds", 30))):
+        raise JobCancelled("stopped early")
     return {"done": True}
