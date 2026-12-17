@@ -46,7 +46,7 @@ jobs:
       - name: Create database + schema
         run: python scripts/migrate.py
 
-      - name: Run tests (SKIP LOCKED, retries, DAG, crash recovery, fencing, user tasks, cron schedules, LISTEN/NOTIFY, job history, retention)
+      - name: Run tests (SKIP LOCKED, retries, DAG, crash recovery, fencing, user tasks, cron schedules, LISTEN/NOTIFY, job history, retention, metrics)
         run: python -m pytest -q
 
   # Known-vulnerability scan of the pinned dependencies (PyPI advisory data via OSV).
@@ -137,6 +137,17 @@ jobs:
           left=$(docker compose exec -T db psql -U qforge -d jobqueue -Atc \
             "SELECT count(*) FROM job_events e LEFT JOIN jobs j ON j.id = e.job_id WHERE j.id IS NULL")
           [ "$left" = 0 ]
+      - name: Prometheus metrics are valid and count real runs
+        run: |
+          set -euo pipefail
+          curl -sf localhost:8090/metrics > metrics.txt
+          # Validate the exposition with Prometheus' own linter.
+          docker run --rm -i --entrypoint promtool prom/prometheus:v3.5.0 check metrics < metrics.txt
+          grep -E '^qforge_job_events_total\{task="echo",queue="default",event="succeeded"\} [1-9]' metrics.txt
+          grep -E '^qforge_job_run_duration_seconds_count\{task="echo",queue="default"\} [1-9]' metrics.txt
+          grep -E '^qforge_queue_depth|^qforge_jobs\{' metrics.txt | head -5
+          curl -sf 'localhost:8090/api/metrics/tasks?minutes=60' \
+            | python -c 'import sys,json; t={x["task"]:x for x in json.load(sys.stdin)["tasks"]}; print(t["fail_always"]); assert t["fail_always"]["dead"]>=1'
       - name: API tokens (admin vs read-only) on a second API instance
         run: |
           set -euo pipefail
