@@ -75,6 +75,8 @@ committed). Try it: `python examples/signup_app.py alice@example.com` and
 `python examples/signup_app.py --fail bob@example.com`. No connection handy? Use
 `app.client.Client(DATABASE_URL).enqueue(...)`.
 
+For Django projects, see the [Django transactional enqueue example](examples/django_transactional_enqueue.py). It passes Django's underlying Psycopg 3 connection to `enqueue()` inside `transaction.atomic()`, leaving commit and rollback to Django.
+
 **4. Recover dead-lettered jobs.** Fixed the bug or the outage that killed a job? Filter
 the dashboard to **dead** and click **Retry**, or call the API. The job goes back to the
 queue with a fresh retry budget; its last error is kept for context.
